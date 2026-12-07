@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.1 — 2026-12-07
+- docs: README puts the quality first — the pack's KL divergence from BF16 is 0.0237 over all tokens, Amazon's official MXFP4 checkpoint's 0.0250 in the same measurement (HawkBearPig's): a badge, the opening, the top table and the features
+
 ## 1.0.0 — 2026-12-07
 - engine: Amazon Ergo (`Amazon-FMR/Ergo`, 1.1T, 55B active) with HawkBearPig's EXL3 quantization (README "Weights") on four GB10 in a switchless ring, TP4 — 64 layers (48 with a 512-token window and RoPE, 16 full without), attention heads split 16 / 2 KV heads a rank; the 256 routed experts and the shared expert split by output quarter (every rank holds a quarter of every expert and computes every (row, slot): all ranks read the same bytes a step, none waits for another's experts); dense layer 0 by intermediate quarters, embedding and head by vocabulary quarters. Collectives a layer: the attention's all-reduce; for the MoE an all-gather of the up activations ‖ the shared expert's, a small fp32 all-reduce of the sums of squares (each expert's output norm), the combine on the quarter (8 slots summed in fp32 in slot order, one rounding, as the official finalize), an all-gather of the output; fp32 sums in rank order, one rounding
 - weights: each node holds and reads only its own rank's part (`cluster.weights_on = "rank"`): `tools/split_tp4.py` cuts the pack by the engine's placement (rules "ergo-split 2"; the bytes the loader would read of the whole pack: `engine/tests/split_check.py`, bit for bit), with `rank.json` and `SHA256SUMS`; `./start.sh check` compares every node's part
