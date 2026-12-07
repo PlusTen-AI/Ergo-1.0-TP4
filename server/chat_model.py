@@ -368,25 +368,28 @@ class Chat:
     def encode_text(self, text):
         return self.text_tok.encode(text, add_special_tokens=False).ids
 
-    def call_grammar(self, tools, named=None, one=False):
+    def call_grammar(self, tools, named=None, one=False, auto=False):
         """P808: the reply's calls from their first token (<ctrl3>, force_ids' first) as an xgrammar structural tag:
-        named → that tool once; required → any of the tools, one or more (one: parallel_tool_calls false)."""
+        named → that tool once; required → any of the tools, one or more (one: parallel_tool_calls false); auto → one
+        call that the model opened itself, as vLLM's Ergo parser at its default --tool-strict-level function (the
+        recipe's): a declared name, arguments any JSON object — the tool's schema only when it says strict: true."""
         tags = []
         for t in tools:
             f = t.get("function", t)
             if named is not None and f.get("name") != named:
                 continue
             head = '{"name":' + json.dumps(f["name"], ensure_ascii=False) + ',"arguments":'
+            schema = (f.get("parameters") or {"type": "object", "properties": {}}) \
+                if not auto or f.get("strict") is True else {"type": "object"}
             tags.append({"type": "tag", "begin": {"type": "token", "token": self.call},
                          "content": {"type": "sequence", "elements": [
                              {"type": "const_string", "value": head},
-                             {"type": "json_schema", "json_schema": f.get("parameters") or
-                              {"type": "object", "properties": {}}, "style": "json"},
+                             {"type": "json_schema", "json_schema": schema, "style": "json"},
                              {"type": "const_string", "value": "}"}]},
                          "end": {"type": "token", "token": self.call_end}})
         return {"type": "structural_tag", "format": {"type": "tags_with_separator", "tags": tags, "separator": "",
                                                      "at_least_one": True,
-                                                     "stop_after_first": bool(named is not None or one)}}
+                                                     "stop_after_first": bool(named is not None or one or auto)}}
 
     def grammar_vocab(self):
         """P808: (each token id's bytes for xgrammar's raw vocabulary, the end ids)"""

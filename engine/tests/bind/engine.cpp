@@ -338,9 +338,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // the server put `tok` in place of the slot's last token: the pending drafts stay (proposals for the exact accept
   // test, verified with the q they were drawn from)
   m.def("spec_last", [](int s, int tok) { g_sq.at(s).last = tok; }, py::arg("slot"), py::arg("token"));
-  // iface *opt* spec_mask (P808 tool_grammar, the server's call grammar): the slot's next draw (run, spec_begin,
-  // spec_round's row 0 — its drafts then unverified) only among the ids whose bit is set in mask (⌈vocab / 32⌉
-  // little-endian uint32 words; b"" clears) — core/spec gm_set
+  // iface *opt* spec_mask (P808 tool_grammar, the server's call grammar): the slot's next draw (run, spec_begin: one
+  // row; spec_round: its verify rows, one mask a row along the drafts) only among the ids whose bit is set in mask (rows
+  // of ⌈vocab / 32⌉ little-endian uint32 words; b"" clears) — core/spec gm_set
   m.def("spec_mask", [](int s, const py::bytes& mask) {
     const std::string v = mask;
     py::gil_scoped_release nogil;
