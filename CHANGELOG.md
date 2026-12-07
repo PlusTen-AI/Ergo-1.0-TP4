@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.3 — 2026-12-07
+- common: the engine build's compiler lines go to the build log only (the screen shows the build start and end; a failed build shows its first errors)
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.2 — 2026-12-07
 - fix: tool_choice auto calls under the call grammar, as vLLM's Ergo parser at its default `--tool-strict-level function` (the official recipe's): from the `<ctrl3>` the model draws to its `<ctrl4>`, a declared tool name and arguments that are a JSON object (the tool's schema when it says `strict: true`); free text stays unconstrained. Before, an auto call was not constrained: a reply whose arguments broke the JSON (an agent's call with one `]` too many) came back as text and the client saw no call (P808)
 - speed: a constrained call keeps its drafts — the server sends a grammar mask for each verify row along the drafts (up to the first draft the grammar refuses), the engine masks those rows; before, one token a round while constrained (P808)
