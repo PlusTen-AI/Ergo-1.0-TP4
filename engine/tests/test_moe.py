@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+"""test_moe.py — kernels/moe (moe.h, quarter split) on one real layer of the HBP EXL3 pack, the four ranks simulated on
+one GPU (each rank's quarters packed from the stored trellises; the all-gathers as torch copies into moe.h's layouts; the
+fp32 all-reduce of the sums of squares as ((r0 + r1) + r2) + r3):
+1. W': the kernel's decode of a packed quarter == the torch mul1 decoder of the whole matrix, columns of the quarter
+2. routing: ids exact, w to 1e-6 vs torch on the kernel's logits (vLLM's rule); logits vs fp64; prefill kind == dec kind;
+   the four ranks route the same bits; moe_plan_ids == moe_route's plan
+3. the MoE output (all four quarters) vs a torch reference of moe.h's formula (fp64 GEMMs, the same rounding points):
+   dec M 32 (real rows: layer L's FFN input of the reference dumps) and prefill 4096 (random rows, 48 checked); the
+   summed Σ y² vs the reference's
+4. batch invariance: rows alone == inside M 32 (dec); prefill 2 × 2048 == 4096; prefill rows' xq / yq == dec (bitwise)
+5. ms (CUDA graph replay, L2 flushed before each) on rank 0: dec M 1 / 8 / 9 / 32 / 36 (real rows) and prefill 2048 —
+   route (router 8 / 4 warps a CTA), up, down, ss + combine, the shared quarter, all; vs the byte floor of a quarter of
+   each distinct expert (273 GB/s) and a plain read of the same bytes
+  tools/agent.sh moek python3 engine/tests/test_moe.py --build      (compile, no GPU lock)
+  tools/agent.sh moek --gpu python3 engine/tests/test_moe.py
+  --part G: only P4500's member-range up / down (G ranges) bitwise vs moe_up / moe_down, and their ms
+  --pf2: only P2950's prefill up / down (plain and 4 ranges) == patch off, bitwise (4 ranks, random and real-mix
+  routing), their ms and the probes (no rotation, no weight loads) vs the FLOP and weight-byte floors
+  --xh DIR: only the scratch's xh per member range vs the kernels as before (DIR/kernels/moe/{moe.h, moe.cu,
+  p2950_pf.cuh}, e.g. from git show 8ae82bd, built as a second module): every output bitwise (prefill 2048: P2950 off /
+  on × plain and 1 / 3 / 4 ranges; decode M 1, 36), moe_scratch_bytes and the routed prefill layer's ms, old / new"""
+import argparse
+import os
+import statistics
+import sys
+import time
+
+import torch
+from safetensors import safe_open
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ext  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--log", default="/tmp/build-moe.log")
+ap.add_argument("--pack", default="/models/Ergo-EXL3-3.08bpw")
+ap.add_argument("--ref", default="/work/ref", help="the reference dumps (<prompt>.safetensors: lNN.out, lNN.attn)")
+ap.add_argument("--layer", type=int, default=10)
+ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--build", action="store_true", help="build the extensions only (no GPU work)")
+ap.add_argument("--part", type=int, default=0, help="P4500 only: the member-range up / down in this many ranges vs "
+                "moe_up / moe_down (prefill 2048 rows, the four ranks: bitwise) and their ms on rank 0, then stop")
+ap.add_argument("--pf2", action="store_true", help="P2950 / P2951 only: the prefill up / down (plain and P4500 ranges) "
+                "patch on == off (2048 rows, random and real-mix routing, the four ranks: bitwise) and their ms on rank "
+                "0 vs the FLOP and byte floors, then stop")
+ap.add_argument("--xh", default="", metavar="DIR", help="xh per member range only: every output bitwise vs the kernels "
+                "built from DIR/kernels/moe (as before the change), the scratch bytes and the routed prefill layer's ms "
+                "old / new (2112-row scratches, the engine's max_rows + kRowSlack), then stop")
+a = ap.parse_args()
+m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
+
+
+def load_ref(d):
+    """the reference module (--xh): tests/bind/moe.cpp + DIR/kernels/moe/moe.cu + src/model/patches.cc, DIR first on the
+    include path (its moe.h and p2950_pf.cuh) — its own symbols, patch switches and scratches"""
+    import contextlib
+    import io
+    from torch.utils import cpp_extension
+    d = os.path.abspath(d)
+    bdir = os.path.join(ext.CACHE, "moe_ref")
+    os.makedirs(bdir, exist_ok=True)
+    srcs = [os.path.join(ext.ROOT, "tests", "bind", "moe.cpp"), os.path.join(d, "kernels", "moe", "moe.cu"),
+            os.path.join(ext.ROOT, "src", "model", "patches.cc")]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            return cpp_extension.load(name=f"{ext.nm.SHORT}_moe_ref", sources=srcs,
+                                      extra_include_paths=[d, os.path.join(ext.ROOT, "src")],
+                                      extra_cflags=["-O3", "-std=c++17"] + ext.NAMES, extra_cuda_cflags=ext.FLAGS,
+                                      build_directory=bdir, with_cuda=True, verbose=True)
+    finally:
+        with open(a.log, "a") as f:
+            f.write(buf.getvalue())
+
+
+mref = load_ref(a.xh) if a.xh else None
+try:
+    msh = ext.load("moe_sh", ["src/kernels/moe/shared.cu", "tests/bind/exl3d_k.cu"], log=a.log)
+except Exception as ex:  # the dense library not ready: the shared quarter from torch (fp32 GEMMs)
+    msh = None
+    print(f"[moe] shared quarter: dense library does not build ({type(ex).__name__}); see {a.log}", flush=True)
+if a.build:
+    print("[moe] built", flush=True)
+    sys.exit(0)
+
+dev = torch.device("cuda")
+H, E, TOPK, I, IQ, HQ, W4 = 8192, 256, 8, 4096, 1024, 2048, 4
+HAD = 0.088388347648
+GBS = 273e9
+SCALE = 2.8284271247461903
+EPS = 1e-12
+fails = []
+t0 = time.time()
+
+
+def ok(cond, what):
+    print(f"[moe] {'ok  ' if cond else 'FAIL'} {what}", flush=True)
+    if not cond:
+        fails.append(what)
+
+
+def bf(x):
+    return x.bfloat16().float()
+
+
+# ---- EXL3 mul1 reference -------------------------------------------------------------------------------------------
+def f16_of(u16):  # int64 tensor of 16-bit patterns → fp16
+    return (((u16 + 32768) % 65536) - 32768).to(torch.int16).view(torch.float16)
+
+
+def mul1_lut(device):  # fp16(h · k_inv + k_bias), h = fp16 bits 0x6400 + bytesum(s · 0x83DCD12D): one rounding
+    s = torch.arange(65536, dtype=torch.int64, device=device)
+    x = (s * 0x83DCD12D) & 0xFFFFFFFF
+    bs = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)
+    h = f16_of(0x6400 + bs).double()
+    kinv = f16_of(torch.tensor([0x1EEE], device=device)).double()
+    kb = f16_of(torch.tensor([0xC931], device=device)).double()
+    return (h * kinv + kb).half()
+
+
+def tile_perm(device):  # ring position → row-major element (tensor_core_perm)
+    perm = []
+    for t in range(32):
+        r0, c0 = (t % 4) * 2, t // 4
+        rows = (r0, r0 + 1, r0 + 8, r0 + 9)
+        perm += [rows[j % 4] * 16 + (c0 if j < 4 else c0 + 8) for j in range(8)]
+    return torch.tensor(perm, dtype=torch.int64, device=device)
+
+
+def wprime(tr):
+    """trellis int16 [kt, nt, 16K] → W' fp16 [16 kt, 16 nt] (state p = the 16 bits ending at bit (p+1)K, MSB-first)."""
+    tr = tr.to(dev)
+    kt, nt, w16 = tr.shape
+    K = w16 // 16
+    u = tr.reshape(-1, w16).to(torch.int64) & 0xFFFF
+    u32 = u[:, 0::2] | (u[:, 1::2] << 16)
+    p = torch.arange(256, device=dev)
+    b0 = ((p + 1) * K - 16) % (256 * K)
+    i0, off = b0 // 32, b0 % 32
+    cat = (u32[:, i0] << 32) | u32[:, (i0 + 1) % (8 * K)]
+    st = (cat >> (48 - off)) & 0xFFFF
+    tile = torch.empty(u.shape[0], 256, dtype=torch.float16, device=dev)
+    tile[:, PERM] = LUT[st]
+    return tile.view(kt, nt, 16, 16).permute(0, 2, 1, 3).reshape(kt * 16, nt * 16)
+
+
+def fwht(x, n=128):
+    shape = x.shape
+    x = x.float().reshape(-1, shape[-1] // n, n)
+    s = 1
+    while s < n:
+        x = x.view(*x.shape[:-1], n // (2 * s), 2, s)
+        a_, b_ = x[..., 0, :], x[..., 1, :]
+        x = torch.stack((a_ + b_, a_ - b_), dim=-2).reshape(*x.shape[:-3], n)
+        s *= 2
+    return x.reshape(shape)
+
+
+LUT, PERM = mul1_lut(dev), tile_perm(dev)
+
+
+def lin_ref(x, tr, suh, svh, f64=True):
+    """EXL3 linear: H128(fp16(H128(x · suh) · 2^-3.5) @ W') · 2^-3.5 · svh in fp32 (GEMM fp64 or fp32)"""
+    xh = (fwht(x.float() * suh.float()) * HAD).half()
+    wp = wprime(tr)
+    g = (xh.double() @ wp.double()).float() if f64 else xh.float() @ wp.float()
+    return fwht(g) * HAD * svh.float()
+
+
+# ---- the layer -----------------------------------------------------------------------------------------------------
+L = a.layer
+pre = f"layers.{L}."
+ff = pre + "feed_forward."
+fh = safe_open(os.path.join(a.pack, f"layer-{L:03d}.safetensors"), "pt", device="cpu")
+g_ = lambda n: fh.get_tensor(n)  # noqa: E731
+router = g_(ff + "gate_kernel").t().contiguous().to(dev)
+bias = g_(ff + "router_bias").float().contiguous().to(dev)
+enorm = g_(ff + "expert_output_norm.scale").float().to(dev)
+snorm = g_(ff + "shared_expert_output_norm.scale").float().to(dev)
+UP = [g_(f"{ff}up_proj.{e}.trellis") for e in range(E)]          # CPU int16 [512, 256, 16 Ku]
+DN = [g_(f"{ff}down_proj.{e}.trellis") for e in range(E)]        # CPU int16 [256, 512, 16 Kd]
+suh_u = torch.stack([g_(f"{ff}up_proj.{e}.suh") for e in range(E)]).to(dev)
+svh_u = torch.stack([g_(f"{ff}up_proj.{e}.svh") for e in range(E)]).to(dev)
+suh_d = torch.stack([g_(f"{ff}down_proj.{e}.suh") for e in range(E)]).to(dev)
+svh_d = torch.stack([g_(f"{ff}down_proj.{e}.svh") for e in range(E)]).to(dev)
+SH = {k: g_(ff + f"shared_{k}") for k in ("up_proj.trellis", "up_proj.suh", "up_proj.svh", "down_proj.trellis",
+                                          "down_proj.suh", "down_proj.svh")}
+SH = {k: v.to(dev) for k, v in SH.items()}
+ku, kd = UP[0].shape[2] // 16, DN[0].shape[2] // 16
+k2u, k2d = 2 * ku, 2 * kd
+# pack every rank's quarters
+TU = [torch.empty(E, 512 * 64 * 8 * ku, dtype=torch.int32, device=dev) for _ in range(W4)]   # moe_tu_words
+TD = [torch.empty(E, 256 * 128 * 8 * kd, dtype=torch.int32, device=dev) for _ in range(W4)]  # moe_td_words
+for e in range(E):
+    up_e, dn_e = UP[e].to(dev), DN[e].to(dev)
+    for r in range(W4):
+        tu, td = m.pack_q(up_e[:, 64 * r:64 * r + 64].contiguous(), dn_e[:, 128 * r:128 * r + 128].contiguous())
+        TU[r][e].copy_(tu), TD[r][e].copy_(td)
+SETR = [(router, bias, TU[r], TD[r], suh_u, svh_u[:, IQ * r:IQ * (r + 1)].contiguous(),
+         suh_d[:, IQ * r:IQ * (r + 1)].contiguous(), svh_d[:, HQ * r:HQ * (r + 1)].contiguous(),
+         enorm[:, HQ * r:HQ * (r + 1)].contiguous(), k2u, k2d) for r in range(W4)]
+for r in range(W4):
+    m.set_rank(r, *SETR[r])
+    m.scratch(r, 4096)
+SNQ = [snorm[HQ * r:HQ * (r + 1)].contiguous() for r in range(W4)]
+if msh is not None:
+    for r in range(W4):
+        msh.set_shared(r, SH["up_proj.trellis"][:, 128 * r:128 * r + 128].contiguous(), SH["up_proj.suh"],
+                       SH["up_proj.svh"][HQ * r:HQ * (r + 1)].contiguous(),
+                       SH["down_proj.trellis"][:, 128 * r:128 * r + 128].contiguous(), SH["down_proj.suh"],
+                       SH["down_proj.svh"][HQ * r:HQ * (r + 1)].contiguous(), SNQ[r], 4096)
+QB = (TU[0].shape[1] + TD[0].shape[1]) * 4 + (H + IQ + IQ + HQ) * 2 + HQ * 4  # a quarter's bytes (trellis, scales, norm)
+print(f"[moe] layer {L}: up K {ku}, down K {kd}, shared K {SH['up_proj.trellis'].shape[2] // 16} · a quarter "
+      f"{QB / 2**20:.2f} MiB (an expert {4 * (TU[0].shape[1] + TD[0].shape[1]) * 4 / 2**20:.1f} MiB) · scratch 128 rows "
+      f"{m.scratch_bytes(128) / 2**20:.1f} MiB, 4096 rows {m.scratch_bytes(4096) / 2**20:.0f} MiB · "
+      f"{time.time() - t0:.0f} s", flush=True)
+
+# 1. W' of packed quarters == the torch decoder's whole matrix, the quarter's columns (expert 7, every rank)
+wu7, wd7 = wprime(UP[7]), wprime(DN[7])
+bad = 0
+for r in range(W4):
+    qu, qd = m.wprime(TU[r][7], TD[r][7], k2u, k2d)
+    bad += int((qu.view(torch.int16) != wu7[:, IQ * r:IQ * (r + 1)].view(torch.int16)).sum())
+    bad += int((qd.view(torch.int16) != wd7[:, HQ * r:HQ * (r + 1)].view(torch.int16)).sum())
+ok(bad == 0, f"W' of the packed quarters (4 ranks, expert 7) == torch decoder of the whole matrices, quarter columns: "
+   f"{bad} values differ")
+del wu7, wd7
+
+
+# ---- inputs --------------------------------------------------------------------------------------------------------
+def real_rows():
+    """layer L's FFN input of the reference dumps: x2 = bf16(rms_norm32(c_b·A + c_r·h) · w_ffn_norm), h = l(L-1).out,
+    A = lL.attn (ergo_ref.py: residual gate c.) — 4 prompts × their dumped rows"""
+    s = fh.get_tensor(pre + "post_attention_residual.scale").float().to(dev)
+    w_ffn = fh.get_tensor(pre + "ffn_norm.weight").float().to(dev)
+    sg = torch.sigmoid(s)
+    cr = torch.where(s < 1, torch.sqrt(1 - sg * sg), sg * torch.sqrt(2 * torch.exp(-s) + torch.exp(-2 * s)))
+    out, refids = [], []
+    for n in ("code", "reason", "tools", "long"):
+        p = os.path.join(a.ref, f"{n}.safetensors")
+        if not os.path.exists(p):
+            continue
+        with safe_open(p, "pt", device="cpu") as d:
+            h = d.get_tensor(f"l{L - 1:02d}.out").float().to(dev)
+            A = d.get_tensor(f"l{L:02d}.attn").float().to(dev)
+            refids.append(d.get_tensor(f"l{L:02d}.ids").int())
+        h1 = sg * A + cr * h
+        out.append(bf(h1 * torch.rsqrt(h1.pow(2).mean(1, keepdim=True) + EPS) * w_ffn).bfloat16().contiguous())
+        RN.append(h1 * torch.rsqrt(h1.pow(2).mean(1, keepdim=True) + EPS))
+    return out, refids
+
+
+RN = []  # the real rows before ffn_norm's weight (--pf2's real-mix rows)
+
+
+def rand_rows(n, seed):
+    g = torch.Generator(device=dev).manual_seed(seed)
+    x = torch.randn(n, H, generator=g, device=dev)
+    w_ffn = fh.get_tensor(pre + "ffn_norm.weight").float().to(dev)
+    return bf(x * torch.rsqrt(x.pow(2).mean(1, keepdim=True) + EPS) * w_ffn).bfloat16().contiguous()
+
+
+RR, RIDS = real_rows()
+if len(RR) < 4:
+    print(f"[moe] reference dumps: {len(RR)} of 4 prompts in {a.ref}: random rows stand in", flush=True)
+    RR = [rand_rows(37, 100 + i) for i in range(4)]
+X32 = torch.cat([x[:8] for x in RR]).contiguous()     # c4 verify: 4 sequences × 8 rows
+X36 = torch.cat([x[:9] for x in RR]).contiguous()     # 4 × 9
+XP = rand_rows(4096, 11)
+
+
+def part_check(G, T=2048):
+    """P4500: up_rot + up_part × G (xq by member into one xgm: every rank's piece, the all-gather implicit) and
+    down_part × G vs moe_up → xg → moe_down, the four ranks: xq, yq and the block squares (via ss) bitwise; ms rank 0"""
+    x = XP[:T].contiguous()
+    ids, _ = m.route(0, x, False)
+    P_ = T * TOPK
+    bd = [P_ * g // G for g in range(G + 1)]
+    sd0 = torch.zeros(T, HQ, dtype=torch.bfloat16, device=dev)  # (ss: the routed block squares, + 0)
+    xq, yb, sb = [], [], []
+    for r in range(W4):
+        m.plan_ids(r, ids, False)
+        xq.append(m.up(r, x, ids, False))
+    xg = torch.stack([q.view(T, TOPK, IQ) for q in xq], 1).reshape(T, 4 * TOPK * IQ).contiguous()
+    for r in range(W4):
+        m.poison(r)
+        m.down(r, xg, False)
+        yb.append(m.yq(r, T))
+        sb.append(m.ss(r, sd0))
+    xgm = torch.full((P_, I), float("nan"), dtype=torch.float16, device=dev)
+    for r in range(W4):
+        m.poison(r)
+        m.up_rot(r, x, ids)
+        for g in range(G):
+            m.up_part(r, T, bd[g], bd[g + 1], xgm, r * IQ, I)
+    mem = m.plan_state(0)[2].long()  # member m's pair index
+    bx = sum(int((xgm[:, IQ * r:IQ * (r + 1)].view(torch.int16) != xq[r].view(P_, IQ)[mem].view(torch.int16)).sum())
+             for r in range(W4))
+    by = bs = 0
+    for r in range(W4):
+        for g in range(G):
+            m.down_part(r, T, bd[g], bd[g + 1], xgm)
+        by += int((m.yq(r, T).view(torch.int16) != yb[r].view(torch.int16)).sum())
+        bs += int((m.ss(r, sd0).view(torch.int32) != sb[r].view(torch.int32)).sum())
+    ok(bx == 0 and by == 0 and bs == 0, f"P4500 prefill {T}, {G} member ranges vs moe_up / moe_down (4 ranks): xq "
+       f"{bx}, yq {by}, Σ y² {bs} values differ")
+
+    def ms(fn, n=7):
+        fn()
+        ts = []
+        for _ in range(n):
+            e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            torch.cuda.synchronize()
+            e0.record()
+            fn()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        return statistics.median(ts)
+    m.plan_ids(0, ids, False)
+    b_up = ms(lambda: m.up_into(0, x, ids, False, xq[0], 8192))
+    b_dn = ms(lambda: m.down(0, xg, False))
+
+    def p_up():
+        m.up_rot(0, x, ids)
+        for g in range(G):
+            m.up_part(0, T, bd[g], bd[g + 1], xgm, 0, I)
+
+    def p_dn():
+        for g in range(G):
+            m.down_part(0, T, bd[g], bd[g + 1], xgm)
+    q_up, q_dn = ms(p_up), ms(p_dn)
+    print(f"[moe] P4500 prefill {T} rank 0 ms: base up {b_up:.2f} + down {b_dn:.2f} = {b_up + b_dn:.2f} · {G} ranges up "
+          f"{q_up:.2f} + down {q_dn:.2f} = {q_up + q_dn:.2f} ({q_up + q_dn - b_up - b_dn:+.2f})", flush=True)
+
+
+if a.part:
+    part_check(a.part)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+
+def pf2_check(T=2048, G=4):
+    """P2950 / P2951: the prefill up / down, plain (moe_up → xg → moe_down) and P4500's ranges (up_rot + up_part × G,
+    down_part × G), patch on (64- and 128-row items) == off, the four ranks: xq, yq, Σ y² bitwise — random rows and
+    real-mix rows (the dumps' rows + noise: a skewed routing). ms on rank 0 (graph replay, L2 flushed) vs the FLOP floor
+    (101 TFLOP/s) and the byte floor (the distinct experts' quarters at 237.6 GB/s, GB10's measured read)"""
+    gg = torch.Generator(device=dev).manual_seed(12)
+    rn = torch.cat(RN)
+    n0 = min(rn.shape[0], T)
+    w_ffn = fh.get_tensor(pre + "ffn_norm.weight").float().to(dev)
+    xr = rn[torch.randint(0, rn.shape[0], (T,), generator=gg, device=dev)] + 0.35 * torch.randn(T, H, generator=gg,
+                                                                                               device=dev)
+    xr[:n0] = rn[:n0]
+    XR = bf(xr * torch.rsqrt(xr.pow(2).mean(1, keepdim=True) + EPS) * w_ffn).bfloat16().contiguous()
+    sd0 = torch.zeros(T, HQ, dtype=torch.bfloat16, device=dev)
+    P_ = T * TOPK
+    bd = [P_ * g // G for g in range(G + 1)]
+    # (name, P2950 warps of the up / the down — (0, 0) = off, probe flags: 2 no rotation, 4 no weight loads, timed only);
+    # the default (16 / 8) first among the forms
+    forms = (("off", (0, 0), 0), ("P2950 16/8", (16, 8), 0), ("P2950 8/8", (8, 8), 0))
+    probes = (("16/8 no-rot", (16, 8), 2), ("16/8 no-W", (16, 8), 4))
+    print(f"[moe] pf2: resident CTAs an SM: 8 warps {m.pf_occ(8)}, 16 warps {m.pf_occ(16)}", flush=True)
+
+    def setp(nw, fl):
+        m.patch("moe_pf_swap", nw[0] > 0)
+        if nw[0]:
+            m.pf_form(nw[0], nw[1], fl)
+
+    def plain(x, ids):
+        xq, yb, sb = [], [], []
+        for r in range(W4):
+            m.plan_ids(r, ids, False)
+            m.poison(r)
+            xq.append(m.up(r, x, ids, False))
+        xg = torch.stack([q.view(T, TOPK, IQ) for q in xq], 1).reshape(T, 4 * TOPK * IQ).contiguous()
+        for r in range(W4):
+            m.poison(r)
+            m.down(r, xg, False)
+            yb.append(m.yq(r, T))
+            sb.append(m.ss(r, sd0))
+        return xq, xg, yb, sb
+
+    def ranged(x, ids):
+        xgm = torch.full((P_, I), float("nan"), dtype=torch.float16, device=dev)
+        yb, sb = [], []
+        for r in range(W4):
+            m.plan_ids(r, ids, False)
+            m.poison(r)
+            m.up_rot(r, x, ids)
+            for g in range(G):
+                m.up_part(r, T, bd[g], bd[g + 1], xgm, r * IQ, I)
+        for r in range(W4):
+            for g in range(G):
+                m.down_part(r, T, bd[g], bd[g + 1], xgm)
+            yb.append(m.yq(r, T))
+            sb.append(m.ss(r, sd0))
+        return xgm, yb, sb
+
+    def nd(u, v):
+        return sum(int((p.view(torch.int16) != q.view(torch.int16)).sum()) if p.dtype != torch.float32 else
+                   int((p.view(torch.int32) != q.view(torch.int32)).sum()) for p, q in zip(u, v))
+
+    flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)
+    fsink = torch.empty((), dtype=torch.int32, device=dev)
+
+    def tm(fn, n=5):
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            fn()
+        torch.cuda.current_stream().wait_stream(s)
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            fn()
+        ts = []
+        for _ in range(n):
+            torch.amax(flush, dim=0, out=fsink)
+            e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            e0.record()
+            gr.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        return statistics.median(ts)
+
+    ub = TU[0].shape[1] * 4 + (H + 2 * IQ) * 2  # an up quarter's bytes the kernel reads (trellis, suh, svh, suh_d)
+    db = TD[0].shape[1] * 4 + HQ * 2
+    fl_f = 2 * T * TOPK * H * IQ / 101e12 * 1e3  # up and down alike (8192 × 1024 = 4096 × 2048)
+    for tag, x in (("random", XP[:T].contiguous()), ("real-mix", XR)):
+        ids, _ = m.route(0, x, False)
+        cnt = torch.bincount(ids.flatten().long(), minlength=E)
+        nz = cnt[cnt > 0]
+        D = int(nz.numel())
+        setp((0, 0), 0)
+        xq0, xg0, yb0, sb0 = plain(x, ids)
+        mem = m.plan_state(0)[2].long()
+        for name, nw, fl in forms[1:]:
+            setp(nw, fl)
+            xq1, _, yb1, sb1 = plain(x, ids)
+            xgm, yb2, sb2 = ranged(x, ids)
+            bx2 = sum(int((xgm[:, IQ * r:IQ * (r + 1)].view(torch.int16) != xq0[r].view(P_, IQ)[mem].view(torch.int16))
+                          .sum()) for r in range(W4))
+            ok(nd(xq1, xq0) == 0 and nd(yb1, yb0) == 0 and nd(sb1, sb0) == 0 and bx2 == 0 and nd(yb2, yb0) == 0 and
+               nd(sb2, sb0) == 0,
+               f"{name} == off, prefill {T} {tag} (4 ranks): plain xq {nd(xq1, xq0)}, yq {nd(yb1, yb0)}, Σ y² "
+               f"{nd(sb1, sb0)} · {G} ranges xq {bx2}, yq {nd(yb2, yb0)}, Σ y² {nd(sb2, sb0)} values differ")
+        xq = torch.empty(T, 8192, dtype=torch.float16, device=dev)
+        xgm = torch.zeros(P_, I, dtype=torch.float16, device=dev)
+        m.plan_ids(0, ids, False)
+        res = {}
+        for name, nw, fl in probes:
+            setp(nw, fl)
+            res[name] = (tm(lambda: m.up_into(0, x, ids, False, xq, 8192)),
+                         tm(lambda: m.down(0, xg0, False)) if fl & 4 else 0.0, 0.0, 0.0)
+        for name, nw, fl in forms:
+            setp(nw, fl)
+            u = tm(lambda: m.up_into(0, x, ids, False, xq, 8192))
+            d = tm(lambda: m.down(0, xg0, False))
+
+            def p_up():
+                m.up_rot(0, x, ids)
+                for g in range(G):
+                    m.up_part(0, T, bd[g], bd[g + 1], xgm, 0, I)
+
+            def p_dn(on=nw[0] > 0):
+                if on:  # P2950: a chain's first down_part waits before its operand (moe_up_rot starts the chain)
+                    m.up_rot(0, x, ids)
+                for g in range(G):
+                    m.down_part(0, T, bd[g], bd[g + 1], xgm)
+            res[name] = (u, d, tm(p_up), tm(p_dn))
+        fl_b = D * ub / 237.6e9 * 1e3, D * db / 237.6e9 * 1e3
+        print(f"[moe] pf2 {tag}: {D} experts, pairs/expert p50 {int(nz.median())} max {int(nz.max())} · floors a "
+              f"kernel: FLOP {fl_f:.2f} ms (101 TF) · bytes up {fl_b[0]:.2f} / down {fl_b[1]:.2f} ms (237.6 GB/s)",
+              flush=True)
+        for name, (u, d, pu, pd) in res.items():
+            if not pu:
+                print(f"[moe] pf2 {tag} {name:18s}: up {u:.2f}" + (f" · down {d:.2f}" if d else "") + " ms (probe)",
+                      flush=True)
+                continue
+            print(f"[moe] pf2 {tag} {name:18s}: up {u:.2f} + down {d:.2f} = {u + d:.2f} ms ({(u + d) / (2 * fl_f):.2f}× "
+                  f"FLOP, {(u + d) / sum(fl_b):.2f}× bytes) · {G} ranges up {pu:.2f} + down {pd:.2f} = {pu + pd:.2f}",
+                  flush=True)
+    setp((16, 8), 0)
+
+
+if a.pf2:
+    pf2_check()
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+
+def xh_check(R, T=2048, MR=2112):
+    """xh per member range: the new kernels (m) == the kernels before (R), the four ranks, each module its own MR-row
+    scratches and patch switches: ids, w, xq (plain) / xgm (ranges), yq, Σ y² partials and the combined out, bitwise —
+    prefill T rows (P2950 off / on × plain and 1 / 3 / 4 member ranges: a range larger than xh runs in pieces) and decode
+    M 1 / 36 (real rows); the scratch poisoned before the up and before the down. Then moe_scratch_bytes(MR) and the
+    routed prefill layer's ms on rank 0 (route, up_rot + up_part × 4, down_part × 4, ss, combine — P4500's form; graph
+    replay, L2 flushed) for P2950 on (the default) and off, old / new."""
+    for r in range(W4):
+        R.set_rank(r, *SETR[r])
+        R.scratch(r, MR), m.scratch(r, MR)
+    b0, b1 = R.scratch_bytes(MR), m.scratch_bytes(MR)
+    print(f"[moe] xh: moe_scratch_bytes({MR}) {b0} → {b1} B ({b0 / 2**20:.1f} → {b1 / 2**20:.1f} MiB, "
+          f"{(b0 - b1) / 2**30:.3f} GiB freed a rank)", flush=True)
+    gs = torch.Generator(device=dev).manual_seed(5)
+    SD = [torch.randn(T, HQ, generator=gs, device=dev).bfloat16().contiguous() for _ in range(W4)]
+
+    def chain(mod, x, dec, G):
+        n = x.shape[0]
+        P_ = n * TOPK
+        ids, w = mod.route(0, x, dec)
+        xs, ys, ss = [], [], []
+        if G == 0:
+            for r in range(W4):
+                mod.plan_ids(r, ids, dec)
+                mod.poison(r)
+                xs.append(mod.up(r, x, ids, dec))
+            xg = torch.stack([q.view(n, TOPK, IQ) for q in xs], 1).reshape(n, 4 * TOPK * IQ).contiguous()
+            for r in range(W4):
+                mod.poison(r)
+                mod.down(r, xg, dec)
+                ys.append(mod.yq(r, n)), ss.append(mod.ss(r, SD[r][:n]))
+        else:
+            bd = [P_ * g // G for g in range(G + 1)]
+            xgm = torch.full((P_, I), float("nan"), dtype=torch.float16, device=dev)
+            for r in range(W4):
+                mod.plan_ids(r, ids, False)
+                mod.poison(r)
+                mod.up_rot(r, x, ids)
+                for g in range(G):
+                    mod.up_part(r, n, bd[g], bd[g + 1], xgm, r * IQ, I)
+            xs = [xgm]
+            for r in range(W4):
+                mod.poison(r)
+                for g in range(G):
+                    mod.down_part(r, n, bd[g], bd[g + 1], xgm)
+                ys.append(mod.yq(r, n)), ss.append(mod.ss(r, SD[r][:n]))
+        st = ((ss[0] + ss[1]) + ss[2]) + ss[3]
+        out = torch.cat([mod.combine(r, SNQ[r], st, SD[r][:n], ids, w) for r in range(W4)], 1)
+        return [ids, w] + xs + ys + ss + [out]
+
+    def nd(u, v):
+        return sum(int((p.view(torch.int16) != q.view(torch.int16)).sum()) if p.element_size() == 2 else
+                   int((p.view(torch.int32) != q.view(torch.int32)).sum()) for p, q in zip(u, v))
+
+    def run(x, dec, G, tag):
+        o0, o1 = chain(R, x, dec, G), chain(m, x, dec, G)
+        d = nd(o0, o1)
+        ok(d == 0 and bool(torch.isfinite(o1[-1].float()).all()),
+           f"xh {tag}: new == old (4 ranks: ids, w, xq, yq, Σ y², out): {d} values differ, out finite")
+
+    x = XP[:T].contiguous()
+    for on in (False, True):
+        for mod in (R, m):
+            mod.patch("moe_pf_swap", on)
+        for G in (0, 1, 3, 4):
+            run(x, False, G, f"prefill {T} P2950 {'on ' if on else 'off'} " + (f"{G} ranges" if G else "plain"))
+    run(RR[0][:1].contiguous(), True, 0, "decode M 1")
+    run(X36, True, 0, "decode M 36")
+
+    flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)
+    fsink = torch.empty((), dtype=torch.int32, device=dev)
+
+    def tm(fn, n=7):
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            fn()
+        torch.cuda.current_stream().wait_stream(s)
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            fn()
+        ts = []
+        for _ in range(n):
+            torch.amax(flush, dim=0, out=fsink)
+            e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            e0.record()
+            gr.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        return statistics.median(ts)
+
+    G = 4
+    P_ = T * TOPK
+    bd = [P_ * g // G for g in range(G + 1)]
+    rid = torch.empty(T, TOPK, dtype=torch.int32, device=dev)
+    rwt = torch.empty(T, TOPK, device=dev)
+    xgm = torch.zeros(P_, I, dtype=torch.float16, device=dev)
+    ssb = torch.zeros(T, 12, device=dev)
+    outb = torch.empty(T, HQ, dtype=torch.bfloat16, device=dev)
+
+    def layer(mod):
+        mod.route_into(0, x, False, rid, rwt)
+        mod.up_rot(0, x, rid)
+        for g in range(G):
+            mod.up_part(0, T, bd[g], bd[g + 1], xgm, 0, I)
+        for g in range(G):
+            mod.down_part(0, T, bd[g], bd[g + 1], xgm)
+        mod.ss_into(0, SD[0], ssb)
+        mod.combine_into(0, SNQ[0], ssb, SD[0], rid, rwt, outb, HQ)
+    for on in (True, False):
+        res = []
+        for mod in (R, m):
+            mod.patch("moe_pf_swap", on)
+            res.append(tm(lambda: layer(mod)))
+        print(f"[moe] xh: routed MoE prefill layer {T} rows, {G} ranges, P2950 {'on (default)' if on else 'off'}, rank 0: "
+              f"{res[0]:.2f} → {res[1]:.2f} ms ({res[1] - res[0]:+.2f})", flush=True)
+    for mod in (R, m):
+        mod.patch("moe_pf_swap", True)
+
+
+if a.xh:
+    xh_check(mref)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+
+# ---- the four ranks ------------------------------------------------------------------------------------------------
+def shared_torch(x, f64=False):
+    """the whole shared expert: (sa, its output before the bf16 rounding) — fp32 GEMMs: the fallback's sd; fp64: the
+    reference"""
+    su = bf(lin_ref(x, SH["up_proj.trellis"], SH["up_proj.suh"], SH["up_proj.svh"], f64=f64))
+    sa = bf(torch.relu(su) ** 2)
+    return sa, lin_ref(sa, SH["down_proj.trellis"], SH["down_proj.suh"], SH["down_proj.svh"], f64=f64)
+
+
+def moe(x, dec, ids=None, w=None, keep=None):
+    """all four ranks: route (or plan the given ids), up, AG, down + shared, ss, AR, combine, AG → out [T, 8192] bf16;
+    keep: a dict that receives ids, w, ss, xq0, yq0"""
+    T = x.shape[0]
+    if ids is None:
+        rt = [m.route(r, x, dec) for r in range(W4)]
+        ids, w = rt[0]
+        same = all(bool(torch.equal(rt[r][0], ids)) and bool(torch.equal(rt[r][1].view(torch.int32), w.view(torch.int32)))
+                   for r in range(1, W4))
+        if not same:
+            ok(False, f"T {T}: the four ranks route the same bits")
+    else:
+        for r in range(W4):
+            m.plan_ids(r, ids, dec)
+    xq = [m.up(r, x, ids, dec) for r in range(W4)]
+    xg = torch.stack([q.view(T, TOPK, IQ) for q in xq], 1).reshape(T, 4 * TOPK * IQ).contiguous()
+    if msh is not None:
+        saq = [torch.empty(T, HQ, dtype=torch.bfloat16, device=dev) for _ in range(W4)]
+        for r in range(W4):
+            msh.up_into(r, x, dec, saq[r], HQ)
+        sa = torch.cat(saq, 1).contiguous()
+    else:
+        sa_f, sd_f = shared_torch(x)
+    sd = []
+    for r in range(W4):
+        m.down(r, xg, dec)
+        if msh is not None:
+            sd.append(torch.empty(T, HQ, dtype=torch.bfloat16, device=dev))
+            msh.down_into(r, sa, dec, sd[r])
+        else:
+            sd.append(sd_f[:, HQ * r:HQ * (r + 1)].bfloat16().contiguous())  # (rounded once here)
+    if keep is not None:
+        keep["xq0"], keep["yq0"] = xq[0], m.yq(0, T)
+    ssr = [m.ss(r, sd[r]) for r in range(W4)]
+    ss = ((ssr[0] + ssr[1]) + ssr[2]) + ssr[3]
+    out = torch.cat([m.combine(r, SNQ[r], ss, sd[r], ids, w) for r in range(W4)], 1)
+    if keep is not None:
+        keep.update(ids=ids, w=w, ss=ss, sd=torch.cat(sd, 1))
+    return out
+
+
+def ref(x, ids, w, sd_full):
+    """moe.h's formula in torch: per pair y (fp64 GEMMs, the kernels' rounding points), ss in fp64, v = bf16(norm ·
+    enorm), R = Σ_k v·w (fp64), S from the given shared output sd_full [n, 8192] (bf16) → (R + S fp64, ss [n, 8])"""
+    n = x.shape[0]
+    V = torch.zeros(n, TOPK, H, dtype=torch.float64, device=dev)
+    ssr = torch.zeros(n, TOPK, dtype=torch.float64, device=dev)
+    for e in sorted(set(ids.flatten().tolist())):
+        r, k = (ids == e).nonzero(as_tuple=True)
+        u = bf(lin_ref(x[r], UP[e], suh_u[e], svh_u[e]))
+        y = bf(lin_ref(bf(torch.relu(u) ** 2), DN[e], suh_d[e], svh_d[e])).double()
+        s2 = (y * y).sum(1)
+        ssr[r, k] = s2
+        V[r, k] = bf((y * torch.rsqrt(s2[:, None] / H + EPS) * enorm[e].double()).float()).double()
+    R = (V * w.double()[:, :, None]).sum(1)
+    S = sd_full.double()
+    S = bf((S * torch.rsqrt((S * S).sum(1, keepdim=True) / H + EPS) * snorm.double()).float()).double()
+    return R + S, ssr
+
+
+def cmp(out, refv):  # out bf16 vs ref fp64: rel, max |Δ|, values > 1 bf16 ulp off
+    o, r = out.double(), refv.double()
+    ulp = (bf(refv).double() - o).abs() > (bf(refv).double().abs() * 2**-7 + 1e-30)
+    return float((o - r).norm() / max(float(r.norm()), 1e-30)), float((o - r).abs().max()), int(ulp.sum()), ulp.numel()
+
+
+def route_ref(lp, bias_):
+    """vLLM's selection and weights from the logit halves [T, 2, 256] (torch fp32; torch.exp where the kernel has
+    __expf: the weights agree to a few fp32 ulp)"""
+    lg = lp[:, 0] + lp[:, 1]
+    s = torch.div(torch.ones_like(lg), 1.0 + torch.exp(-lg))
+    c = s + bias_[None, :]
+    kb = c.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    kb = torch.where(kb & 0x80000000 != 0, kb ^ 0xFFFFFFFF, kb | 0x80000000)
+    e = torch.arange(E, device=lg.device)
+    ids_ = E - (torch.topk((kb << 16) | (E - e)[None, :], TOPK, dim=1).values & 0xFFFF)
+    sel = torch.gather(s, 1, ids_)
+    tot = torch.zeros_like(sel[:, 0])
+    for k in range(TOPK):
+        tot = tot + sel[:, k]
+    sc = torch.full_like(tot, SCALE) / torch.where(tot > 0, tot, torch.ones_like(tot))
+    return ids_.int(), sel * sc[:, None], lg
+
+
+# 2. routing
+ids, w = m.route(0, X32, True)
+lp = m.logits(0, 32)
+ri, rw, lg = route_ref(lp, bias)
+dw = float(((w - rw).abs() / rw.abs()).max())
+ok(bool((ids == ri).all()) and dw < 1e-6 and float((w.sum(1) - SCALE).abs().max()) < 1e-5,
+   f"routing (32 real rows) vs torch (vLLM's rule) on the kernel's logits: ids {int((ids != ri).sum())} differ, w max "
+   f"rel {dw:.1e}")
+l64 = X32.double() @ router.double().t()
+ok(float((lg.double() - l64).abs().max()) < 1e-4, f"logits vs fp64: max |Δ| {float((lg.double() - l64).abs().max()):.2e}")
+if RIDS:
+    refset = {tuple(sorted(t)) for d in RIDS for t in d.tolist()}
+    hit = sum(tuple(sorted(t)) in refset for t in ids.tolist())
+    print(f"[moe] info: {hit}/32 rows' 8 experts are a reference row's (lL.ids of the dumps)", flush=True)
+ps_dec = m.plan_state(0)
+ids_p, w_p = m.route(0, X32, False)
+lp_p = m.logits(0, 32)
+ps_pf = m.plan_state(0)
+ok(bool(torch.equal(ids_p, ids)) and bool(torch.equal(w_p.view(torch.int32), w.view(torch.int32))) and
+   bool(torch.equal(lp_p.view(torch.int32), lp.view(torch.int32))) and bool(torch.equal(ps_dec[2], ps_pf[2])),
+   "routing prefill kind == dec kind (logits, ids, w, members bitwise)")
+mem = ps_dec[2].long()
+key = ids.flatten().long()[mem] * 4096 + mem
+ok(bool((key[1:] > key[:-1]).all()) and mem.numel() == 256 and int(ps_dec[0][1]) == len(set(ids.flatten().tolist())),
+   f"plan: members grouped by expert, pairs ascending ({int(ps_dec[0][1])} experts, {int(ps_dec[0][0])} items)")
+plan_same = True
+for T_, dec_, X_ in ((32, True, X32), (4096, False, XP)):
+    i_, _ = m.route(0, X_, dec_)
+    s1 = m.plan_state(0)
+    m.plan_ids(0, i_, dec_)
+    s2 = m.plan_state(0)
+    plan_same &= all(bool(torch.equal(u_, v_)) for u_, v_ in zip(s1, s2))
+ok(plan_same, "moe_plan_ids == moe_route's plan (dec M 32, prefill M 4096: info, items, members bitwise)")
+
+# 3. + 4. correctness and batch invariance
+for r in range(W4):
+    m.poison(r)
+K32 = {}
+o32 = moe(X32, True, keep=K32)
+t1 = time.time()
+rv, rss = ref(X32, K32["ids"], K32["w"], K32["sd"])
+r_ = cmp(o32, rv)
+dss = float(((K32["ss"][:, :TOPK].double() - rss).abs() / rss).max())
+ok(r_[0] < 3e-3 and dss < 5e-3, f"dec M 32 (real rows, {m.info(0)[1]} experts): out vs reference rel {r_[0]:.2e}, max "
+   f"|Δ| {r_[1]:.2e}, > 1 bf16 ulp {r_[2]}/{r_[3]} · Σ y² max rel {dss:.1e} ({time.time() - t1:.0f} s)")
+if msh is not None:
+    r_ = cmp(K32["sd"], shared_torch(X32, f64=True)[1])
+    ok(r_[0] < 3e-3, f"shared quarters (dense library: up quarter, gathered sa, down quarter) vs fp64: rel {r_[0]:.2e}, "
+       f"> 1 bf16 ulp {r_[2]}/{r_[3]}")
+alone = all(bool(torch.equal(moe(X32[i:i + 1].contiguous(), True), o32[i:i + 1])) for i in (0, 7, 31))
+ok(alone, "rows 0, 7, 31 alone == inside M 32 (dec, all four ranks, bitwise)")
+o8 = moe(X32[:8].contiguous(), True)
+ok(bool(torch.equal(o8, o32[:8])), "M 8 == rows 0 … 7 of M 32 (dec, bitwise)")
+KP = {}
+o4k = moe(XP, False, keep=KP)
+oa = moe(XP[:2048].contiguous(), False)
+ob = moe(XP[2048:].contiguous(), False)
+ok(bool(torch.equal(torch.cat([oa, ob]), o4k)) and bool(torch.isfinite(o4k.float()).all()),
+   "prefill 2 × 2048 == 4096 (bitwise), finite")
+KD = {}
+moe(XP[:32].contiguous(), True, keep=KD)
+ok(bool(torch.equal(KP["xq0"][:32], KD["xq0"])) and bool(torch.equal(KP["yq0"][:256], KD["yq0"])),
+   "prefill rows 0 … 31: up xq and down yq == dec M 32 (rank 0, bitwise)")
+sel = list(range(16)) + list(range(2040, 2056)) + list(range(4080, 4096))
+t1 = time.time()
+rv, rss = ref(XP[sel].contiguous(), KP["ids"][sel], KP["w"][sel], KP["sd"][sel])
+r_ = cmp(o4k[sel], rv)
+dss = float(((KP["ss"][sel, :TOPK].double() - rss).abs() / rss).max())
+ok(r_[0] < 3e-3 and dss < 5e-3, f"prefill 4096 ({m.info(0)[1]} experts, {m.info(0)[0]} items): 48 rows vs reference "
+   f"rel {r_[0]:.2e}, max |Δ| {r_[1]:.2e}, > 1 bf16 ulp {r_[2]}/{r_[3]} · Σ y² max rel {dss:.1e} "
+   f"({time.time() - t1:.0f} s)")
+del KP, KD, oa, ob, o4k
+torch.cuda.empty_cache()
+
+if a.no_time or fails:
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+# 5. ms (rank 0; every rank does the same work)
+flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)  # 256 MiB, written once: the flush itself only reads
+fsink = torch.empty((), dtype=torch.int32, device=dev)
+
+
+def timed(fn, n=15):
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        fn()  # warm
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn()
+    ts = []
+    for _ in range(n):
+        torch.amax(flush, dim=0, out=fsink)  # read-only: L2 left clean (a write flush's dirty lines would be written
+        # back inside the timed replay)
+        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        e0.record()
+        g.replay()
+        e1.record()
+        torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1))
+    return statistics.median(ts) * 1e3  # µs
+
+
+RB = E * H * 2
+SQ = (SH["up_proj.trellis"].numel() + SH["down_proj.trellis"].numel()) // 4 * 2 + (H + HQ + H + HQ) * 2
+cases = [(1, True, RR[0][:1]), (8, True, RR[0][:8]), (9, True, RR[0][:9]), (32, True, X32), (36, True, X36),
+         (2048, False, XP[:2048])]
+for T, dec, xT in cases:
+    xT = xT.contiguous()
+    rid = torch.empty(T, TOPK, dtype=torch.int32, device=dev)
+    rwt = torch.empty(T, TOPK, device=dev)
+    xq = torch.empty(T, 8192, dtype=torch.float16, device=dev)
+    xg = torch.zeros(T, 32768, dtype=torch.float16, device=dev)
+    sd = torch.zeros(T, HQ, dtype=torch.bfloat16, device=dev)
+    sa = torch.zeros(T, H, dtype=torch.bfloat16, device=dev)
+    ss = torch.zeros(T, 12, device=dev)
+    out = torch.empty(T, HQ, dtype=torch.bfloat16, device=dev)
+    m.route_into(0, xT, dec, rid, rwt)
+    torch.cuda.synchronize()
+    D = m.info(0)[1]
+    nrep = 5 if T > 128 else 15
+    if dec:
+        rt = {}
+        for wpc in (8, 4):
+            m.router_warps(wpc)
+            rt[wpc] = timed(lambda: m.route_into(0, xT, dec, rid, rwt), nrep)
+        lp4 = m.logits(0, T).clone()
+        m.router_warps(8)
+        m.route_into(0, xT, dec, rid, rwt)
+        same_rt = bool(torch.equal(m.logits(0, T).view(torch.int32), lp4.view(torch.int32)))
+        m.router_warps(4)  # the default
+        if not same_rt:
+            ok(False, f"M {T}: router 4 warps a CTA == 8 (logits bitwise)")
+    else:
+        rt = {8: timed(lambda: m.route_into(0, xT, dec, rid, rwt), nrep)}
+    m.up_into(0, xT, rid, dec, xq, 8192)
+    xg[:, :8192].copy_(xq)  # rank 0's piece; the other pieces' values do not change the work
+    us_up = timed(lambda: m.up_into(0, xT, rid, dec, xq, 8192), nrep)
+    us_dn = timed(lambda: m.down(0, xg, dec), nrep)
+    us_cb = timed(lambda: (m.ss_into(0, sd, ss), m.combine_into(0, SNQ[0], ss, sd, rid, rwt, out, HQ)), nrep)
+    us_sh = None
+    if msh is not None:
+        saq = torch.empty(T, HQ, dtype=torch.bfloat16, device=dev)
+        us_sh = timed(lambda: (msh.up_into(0, xT, dec, saq, HQ), msh.down_into(0, sa, dec, sd)), nrep)
+
+    def all_():
+        m.route_into(0, xT, dec, rid, rwt)
+        if msh is not None:
+            msh.up_into(0, xT, dec, saq, HQ)
+        m.up_into(0, xT, rid, dec, xq, 8192)
+        m.down(0, xg, dec)
+        if msh is not None:
+            msh.down_into(0, sa, dec, sd)
+        m.ss_into(0, sd, ss)
+        m.combine_into(0, SNQ[0], ss, sd, rid, rwt, out, HQ)
+    us_all = timed(all_, nrep)
+    ex = torch.unique(rid.flatten()).to(torch.int32).contiguous()
+    us_rd = timed(lambda: m.read_experts(0, ex), nrep)
+    fl = D * QB / GBS * 1e6
+    sh = f" · shared quarter {us_sh:7.1f} µs (floor {SQ / GBS * 1e6:.1f})" if us_sh is not None else ""
+    rtx = f"route {rt[8]:6.1f} µs" + (f" (4 warps {rt[4]:6.1f})" if 4 in rt else "") + f" (floor {RB / GBS * 1e6:.1f})"
+    if dec:
+        print(f"[moe] dec M {T:2d}: {D:3d} experts · up+down {us_up + us_dn:7.1f} µs (up {us_up:6.1f}, down {us_dn:6.1f}) "
+              f"· floor {fl:6.1f} µs ({(us_up + us_dn) / fl:.2f}×) · plain read {us_rd:6.1f} µs · {rtx} · ss+combine "
+              f"{us_cb:5.1f} µs{sh} · all {us_all:7.1f} µs", flush=True)
+    else:
+        tf = 2 * T * TOPK * 2 * H * IQ / 1e12
+        print(f"[moe] prefill {T}: {D} experts, {m.info(0)[0]} items · up+down {(us_up + us_dn) / 1e3:.2f} ms (up "
+              f"{us_up / 1e3:.2f}, down {us_dn / 1e3:.2f}) · {tf:.2f} TFLOP → {tf / ((us_up + us_dn) * 1e-6):.1f} TFLOPS "
+              f"· byte floor {fl / 1e3:.2f} ms · {rtx} · ss+combine {us_cb / 1e3:.2f} ms{sh} · all {us_all / 1e3:.2f} ms",
+              flush=True)
+print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+sys.exit(1 if fails else 0)

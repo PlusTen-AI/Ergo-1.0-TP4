@@ -1,0 +1,52 @@
+Ergo-1.0-TP4 (the Plus engine for Amazon Ergo)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "Amazon Ergo Open-Weights
+License" below.
+
+Amazon Ergo Open-Weights License (server/proto/LICENSE.Amazon-Ergo, a copy of the checkpoint's LICENSE.md):
+  server/proto/chat_template.jinja — from the checkpoint Amazon-FMR/Ergo-bf16 @ 173c7520 (the same file as
+  Amazon-FMR/Ergo @ 6c3135eb and HawkBearPig/Ergo-EXL3-3.08bpw @ dc4d327f), unchanged except one leading comment line
+  naming its license. Copyright Amazon. The license's terms apply to it.
+
+This product includes code ported from or written after:
+  vLLM (https://github.com/vllm-project/vllm @ b338d208), Apache License 2.0, Copyright the vLLM authors —
+    server/chat_model.py's prompt encoder, reasoning split and tool-call grammar are written after its Ergo renderer,
+    tokenizer and parser (vllm/renderers/ergo.py, vllm/tokenizers/ergo.py, vllm/parser/ergo.py), its tool_choice call
+    grammar and xgrammar vocabulary (P808: call_grammar, grammar_vocab) after vllm/tool_parsers/
+    ergo_engine_tool_parser.py and vllm/tokenizers/ergo.py xgrammar_tokenizer_info; the strict-thinking
+    rule (P807: engine/src/kernels/sample, engine/src/core/spec.cc) after its ErgoStrictThinkingLogitsProcessor
+    (vllm/models/ergo/strict_thinking.py); the rounding points of engine/src/kernels/{attn,moe,glue} after
+    vllm/models/ergo/nvidia/ and csrc/fused_qknorm_rope_kernel.cu, csrc/moe/topk_softmax_kernels.cu; the DSpark drafter
+    (engine/src/core/drafter.{h,cc}, engine/src/kernels/dsk) after vllm/model_executor/models/qwen3_dflash.py,
+    qwen3_dspark.py and vllm/v1/worker/gpu/spec_decode/.
+  ExLlamaV3 (https://github.com/turboderp-org/exllamav3, v1.4.2 @ 5f3c537 and dev @ 2d79ab5), MIT License, Copyright
+    (c) 2025 Turboderp — the EXL3 format and its decode, the mul1 codebook included: tools/ref/exl3_ref.py,
+    engine/src/kernels/expert/fmt_exl3.cuh, the tiling of engine/src/kernels/exl3/ (exl3_impl.cuh, exl3_tiled.cuh,
+    p1304_pf.cuh, p1308_pf2.cuh); the drafts' confidence calibration of server/scheduler.py's verify cost
+    (generator/draft_confidence.py). Each file says so.
+  TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — the Hadamard rotation and the lane form of
+    engine/src/kernels/expert/fmt_exl3.cuh, the structure of engine/src/kernels/exl3/exl3_impl.cuh and the tiling of
+    exl3_tiled.cuh, p1304_pf.cuh, p1308_pf2.cuh (each file says so).
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets, flow control and the
+    bulk all-reduce as reduce-scatter and all-gather posts — written anew), and the design of copy drafts
+    (server/copy_draft.py; the design only, no code). The paced L2 prefetch of
+    engine/src/kernels/misc/p350_l2pf.cuh, the MMA fragment layout of engine/src/kernels/gemm/gemm_prim.cuh and the
+    prefill tile of gemm_e8_pf.cuh follow Pico's measurements and design on GB10 (the findings, no code).
+  gr8 — the ring's rails by direction (engine/src/kernels/comm/ring.h, the non-striped per-peer rails of its two-rail
+    fabric; the design, no code).
+
+The model's math (docs/model.md) and the reference forwards (tools/ref/ergo_ref.py, tools/ref/dspark_ergo_ref.py) are
+written from vLLM @ b338d208 (vllm/models/ergo/, vllm/model_executor/models/qwen3_dspark.py and qwen3_dflash.py,
+vllm/v1/worker/gpu/spec_decode/; Apache-2.0), cross-checked with transformers @ fbdb715 (src/transformers/models/ergo/;
+Apache-2.0) and SGLang's Ergo pull request #54692 @ f6437e1 (python/sglang/srt/models/ergo.py, serving_ergo.py;
+Apache-2.0); tools/ref/ergo_ref.py runs transformers v5.26.0's Ergo modules (imported, not copied) where the two agree.
+The EXL3 format follows exllamav3 v1.4.2 @ 5f3c537 (MIT).
+
+Not part of this repository (each under its own license, fetched as README.md "Weights" says):
+  the model weights — Amazon-FMR/Ergo (Amazon Ergo Open-Weights License), as quantized to EXL3 by HawkBearPig (the
+    pack and its commit: README.md "Weights"); each node's part is cut from it by tools/split_tp4.py;
+  the DSpark drafter Amazon-FMR/Ergo-dspark @ dd6ea892 (Amazon Ergo Open-Weights License), made 4-bit by
+    tools/draft_q4.py.

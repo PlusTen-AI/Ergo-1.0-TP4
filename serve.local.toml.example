@@ -1,0 +1,43 @@
+# serve.local.toml — your four machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and ERGO_<SECTION>_<KEY> or
+# --set wins over all). This model runs on four nodes in a ring (serve.model.toml: cluster.world 4) and each node holds
+# only its own part of the weights (cluster.weights_on "rank"; README "Weights").
+
+[cluster]
+# Required. The three other nodes in cable order round the ring, as ssh reaches them from the head (key login, no
+# password): "user@host" or a ~/.ssh/config name. The head is cabled to the first, each node to the next, the last back
+# to the head (head → node-b → node-c → node-d → head). The cables are found at every start.
+nodes = ["user@192.0.2.12", "user@192.0.2.13", "user@192.0.2.14"]
+# How the head reaches each of them by plain IP (the command link; small messages). Default: its ssh host.
+# node_addrs = ["192.0.2.12", "192.0.2.13", "192.0.2.14"]
+# TCP ports, if these are taken (the ring's transport also uses nccl_port + 1 on every node).
+# nccl_port = 29611
+# link_port = 29650
+
+[paths]
+# Required. The folder of each node's own part of the weights (tools/split_tp4.py: rank.json, SHA256SUMS, draft/),
+# the same path on all four.
+weights = "/home/user/models/Ergo-TP4"
+
+# ---- Often changed: uncomment what you need (the values shown are the defaults) ----
+
+# [server]
+# port = 8888                       # HTTP port
+# api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
+# served_name = "Amazon-FMR/Ergo"   # the model name in the API
+# slots = 4                         # requests served at the same time
+# context = 560000                  # tokens a request at most (prompt + output)
+# max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
+# memory_free_gib = 5               # memory left free on each machine after the KV pool
+# kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+
+# [decode]
+# draft = true                      # speculative decoding with DSpark (false = plain decoding, no drafter loaded)
+# copy = true                       # copy drafts when a reply repeats text of its history (rewrites, echoed code)
+
+# [thinking]
+# budget_low = 2048                 # thinking-token budget per effort level (0 = none); a request's own wins
+# budget_medium = 8192
+# budget_high = 0
+# loop_guard = true                 # close a looping thinking once per reply
