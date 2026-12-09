@@ -177,9 +177,9 @@ Tell the person:
   or less if the pool holds less); a request without `max_tokens` may write up to 131,072.
 - Prompts are read with 8-bit operands by default (faster, lossy for the prompt's numbers only; README "8-bit prompt
   chunks"): `prefill_8bit = "off"` and `prefill_attn_fp8 = false` under `[server]` in `serve.local.toml` turn it off.
-- Thinking is on by default (Ergo always reasons unless told not to). `reasoning_effort`: `none` = off; `minimal` /
-  `low` = a 2,048-token thinking budget; `medium` = 8,192; `high`, `xhigh`, `max` or not sent = no budget. The model
-  has one reasoning effort; the names set only the budget. The reasoning comes back as `reasoning_content`.
+- Thinking is on by default (Ergo always reasons unless told not to). The model has one reasoning effort, so thinking
+  is on or off: `reasoning_effort: "none"` = off; every other effort name, or none sent = on. The reasoning comes back
+  as `reasoning_content`.
 - Text only: Ergo takes no images.
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart` — all on the head; they act on all four.

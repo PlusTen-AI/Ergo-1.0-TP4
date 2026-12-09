@@ -60,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
@@ -87,7 +87,7 @@ the API; ranks 1–3 follow its steps. Text in, text out (Ergo reads no images).
   KV pool (~1.26M tokens beside the weights: [Memory](#memory-and-the-kv-pool)), and requests are admitted by it.
 - **Agent-ready.** Ergo's own chat protocol (vLLM's renderer: messages straight to token ids, the same ids as the
   checkpoint's chat template), its reasoning and tool calls parsed by token id, strict thinking as the official servers
-  apply it, thinking budgets by effort, prefix reuse across turns even when the client drops the last reply's
+  apply it, prefix reuse across turns even when the client drops the last reply's
   reasoning.
 
 ## Why an engine of its own
@@ -122,7 +122,7 @@ the router's low-M GEMM tiers — need compute capability 9 or 10, and GB10 is `
   all-reduces as reduce-scatter + all-gather posts; the node across the ring reached through a neighbour.
 
 Left out: vLLM's FLy acceptance (lossy: it keeps drafts the standard rule rejects) and its synthetic acceptance (a
-benchmarking mode). Ergo takes no images and has one reasoning effort: the effort names set only a thinking budget.
+benchmarking mode). Ergo takes no images and has one reasoning effort: thinking on or off.
 
 ## Weights
 
@@ -425,7 +425,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `decode.verify` | `"gate"` | How a round's verify lengths are chosen: by `decode.gate`; `"cost"` (P805, all sequences together) needs the round-cost table `server/model.py` `ROUND_VERIFY_MS` measured on the four nodes |
 | `decode.gate` | `0.2` | g > 0: a sequence's drafts while the product of their confidences stays ≥ g; `0`: every draft verified (vLLM's Fixed K) — lossless either way |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
-| `thinking.budget_low` / `_medium` / `_high` | `2048`, `8192`, `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
+| `thinking.budget_low` / `_medium` / `_high` | `0`, `0`, `0` | Thinking-token budget per effort level (0 = none, Ergo's default at every level); a request's `thinking_budget` wins |
 | `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `ERGO_PATCHES="+name,-name"`) |
 
@@ -437,17 +437,13 @@ are shaped like vLLM's. A request that sends no sampling fields gets the checkpo
 (temperature 1.0, top_p 0.99, the model card's values).
 
 **Thinking.** Ergo always reasons unless told not to; the reasoning comes back as `reasoning_content` (and
-`reasoning`). Turn it off with `reasoning_effort: "none"`, `chat_template_kwargs: {"enable_thinking": false}` (or
-`{"thinking": false}`). The model has one reasoning effort ("fixed reasoning effort" on its card), so the effort names
-set only a thinking budget; a budget (setting or request) closes the thinking block when reached and the model
-answers.
+`reasoning`). The model has one reasoning effort ("fixed reasoning effort" on its card): thinking is on or off, and a
+client's effort names map onto that.
 
-| reasoning_effort | thinking | budget (tokens) |
-| :--- | :--- | ---: |
-| none (or enable_thinking false) | off | — |
-| minimal, low | on | 2,048 |
-| medium | on | 8,192 |
-| high, xhigh, max, or not sent | on | no budget |
+| reasoning_effort | thinking |
+| :--- | :--- |
+| none (or `chat_template_kwargs: {"enable_thinking": false}` / `{"thinking": false}`) | off |
+| minimal, low, medium, high, xhigh, max, or not sent | on |
 
 **Strict thinking** is on, as in both official servers: while the reply reasons, no control token but the block's end
 can be sampled (so a reply cannot end inside its reasoning), and the block cannot close on its first token.

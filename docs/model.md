@@ -353,5 +353,5 @@ tool call (JSON `{"name","arguments"}`), `<ctrl100>` 248 ends a turn (= eos). Th
 as vLLM's `encode_ergo_messages` (`v/renderers/ergo.py:156-213`), identical to the checkpoint's `chat_template.jinja`
 under Hugging Face for client text without control-looking strings (`engine/tests/chat_check.py`). Thinking off =
 `<ctrl1><ctrl2>` at the end of the prompt (the template's `enable_thinking`, vLLM / SGLang `thinking`); the model card
-has one reasoning effort ("Fixed reasoning effort"), so efforts only pick the thinking budget. Parser: vLLM
+has one reasoning effort ("Fixed reasoning effort"): thinking on or off, every effort name but none = on. Parser: vLLM
 `v/parser/ergo.py:54-95` = SGLang `serving_ergo.py:438-606` (details in chat_model.py's docstring).

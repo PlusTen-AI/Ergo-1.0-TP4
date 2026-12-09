@@ -21,8 +21,9 @@ vLLM and SGLang (server.plain_specials false: it becomes the token, as Hugging F
 Efforts: Ergo has one reasoning effort (model card: "Fixed reasoning effort"); its only switch is thinking on / off
 (the template's enable_thinking; vLLM / SGLang also read chat_template_kwargs "thinking", vllm/tokenizers/ergo.py:260).
 none / no_think / enable_thinking false / thinking false → off: the prompt closes the reasoning block and the reply
-starts in content. A named effort picks only the [thinking] budget: minimal / low → low, medium, high / xhigh / max →
-high (no budget); none named → high (the model's default: reasoning on, no budget).
+starts in content. A named effort picks only the [thinking] budget level: minimal / low → low, medium, high / xhigh /
+max → high; none named → high — every level's budget 0 in serve.model.toml, so thinking is simply on (the model's
+default, no budget).
 
 Parser: vLLM's ergo parser (vllm/parser/ergo.py:54-95) = SGLang's ErgoOutputParser (serving_ergo.py:438-606): the
 reply starts in reasoning (the prompt ends with <ctrl1>); <ctrl2> ends it; in content <ctrl1> reopens reasoning and

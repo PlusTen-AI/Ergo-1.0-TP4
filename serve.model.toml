@@ -77,7 +77,8 @@ verify = "gate"
 gate = 0.2
 
 [thinking]
-# Thinking-token budget per effort level (0 = no budget; server/chat_model.py's levels)
-budget_low = 2048
-budget_medium = 8192
+# Thinking-token budget per effort level (0 = no budget; server/chat_model.py's levels). Ergo has one reasoning effort:
+# thinking is on or off ("none"), no budget at any level — as the other engines
+budget_low = 0
+budget_medium = 0
 budget_high = 0
