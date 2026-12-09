@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.1 — 2026-12-09
+- common: README: the top table without the 8-bit prompt KL row
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.0 — 2026-12-09
 - weights: the served pack is `Plus-Ten/Ergo-EXL3-2.90bpw` @ 4485f26c (2.9017 bpw, 109 files, 410.4 GB): HawkBearPig's 3.08 pack with 23 routed-expert matrices one bit narrower, quantized again from `Amazon-FMR/Ergo-bf16` the way the 3.08 pack was (which and how: the pack's card); every other byte, the layout and the tools the same; a node's part ~97 GiB (the experts 90.46 GiB a node instead of 96.21). KL against the 3.08 pack 0.0110 over all rows (98.32 % the same top token; real function-calling sessions 0.0014); KL from BF16 about 0.030 = 0.0237 (the 3.08 pack, HawkBearPig's measurement) + 3/5 × 0.0110 (README "Weights"). `serve.model.toml` [paths], `plus.toml` ckpt `Ergo-EXL3-2.90bpw-TP4`, `tools/split_tp4.py` SOURCE
 - tools: `tools/split_tp4.py --variant` makes a variant pack's rank folders from its parent's and the changed files (hard links, headers checked); `tools/merge_tp4.py` puts the four rank folders back into the whole pack, byte for byte (every file checked against the pack's SHA256SUMS)

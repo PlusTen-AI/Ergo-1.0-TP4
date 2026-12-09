@@ -39,7 +39,6 @@ with one setting ([8-bit prompt chunks](#8-bit-prompt-chunks)).
 | Ergo on 4× DGX Spark (bench_lite · effort high · T 1.0, top_p 0.99 · seed 1) | 1.0 · 3.08 pack · 560K | 1.1 · 2.90 pack · 1M · 8-bit prompts |
 | :--- | ---: | ---: |
 | quality: KL from BF16, all tokens (official MXFP4: 0.0250) | 0.0237 | ≈ 0.030¹ |
-| prompts read 8-bit: KL from the same prompt read A16 | — | 0.0087² |
 | one agent writing code · prose (8K context), tok/s | 38.3 · 31.4 | **37.7 · 39.5** |
 | four agents at once, total: code · prose, tok/s | 71.0 · 64.9 | **74.1 · 65.9** |
 | short code completion, greedy: 1 · 4 at once (total), tok/s | — | **61.9 · 128.4** |
@@ -48,8 +47,7 @@ with one setting ([8-bit prompt chunks](#8-bit-prompt-chunks)).
 | context a request · in the shared KV pool (5 GiB kept free) | 560,000 · ~0.6M | **1,048,576** · ~1.26M |
 
 ¹ 0.0237 (the 3.08 pack from BF16, HawkBearPig's measurement) + 3/5 × 0.0110 (the 2.90 pack against the 3.08,
-measured): [Weights](#weights). ² At prompt positions, 2K-token rows (a 55K prompt: 0.0120); answer tokens are computed
-A16 ([8-bit prompt chunks](#8-bit-prompt-chunks)).
+measured): [Weights](#weights).
 
 ```sh
 git clone https://github.com/PlusTen-AI/Ergo-1.0-TP4.git && cd Ergo-1.0-TP4
@@ -62,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
