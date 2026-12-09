@@ -1,7 +1,7 @@
 // attn.cu — Ergo attention (attn.h): the step's rotary table, prep (q / k norms, RoPE, KV write), core (decode-kind
 // chunks + fold, prefill-kind one pass), prefill ring store. Math and rounding points: attn.h. Built on Inkling-2-Small's
 // attention (models/inkling-2-small/engine/src/kernels/attn: core_k / fold_k / P2900 / P2902 / P2905), without its
-// relative bias, gate, sink, clips, τ and INT4 rows.
+// relative bias, gate, sink, clips, τ and INT4 rows. server.prefill_attn_fp8: attn_pf_fp8.cuh.
 #include "kernels/attn/attn.h"
 
 #include <cuda_fp16.h>
@@ -19,6 +19,7 @@
 namespace PLUS_NS {
 
 int g_attn_dec_nw = 0;  // test override of P2910's warps (0: the rule; tests/bind/attn.cpp only)
+bool g_attn_pf_fp8 = false;  // server.prefill_attn_fp8 (attn.h)
 
 namespace {
 
@@ -548,6 +549,7 @@ void launch_core(const CoreArgs& a, int grid, cudaStream_t s) {
 
 #include "kernels/attn/p2905_attn_pf_turns.cuh"
 #include "kernels/attn/p2911_attn_pf_pvqk.cuh"
+#include "kernels/attn/attn_pf_fp8.cuh"
 
 }  // namespace
 
@@ -609,6 +611,10 @@ void attn_core(const AttnRows& rows, const bf16* q, long ldq, const AttnW& w, co
     const bool turns = patch::on(patch::attn_pf_turns);  // P2905: two warp groups taking turns
     const bool pvqk = patch::on(patch::attn_pf_pvqk);    // P2911: one turn a tile (P·V(u − 1) + QK(u))
     a.pv |= patch::on(patch::attn_pf_lean) ? 16 : 0;      // P2912 (in P2911's kernel)
+    if (w.full && g_attn_pf_fp8) {  // server.prefill_attn_fp8: e4m3 q / p' × the FP8 cache (attn_pf_fp8.cuh)
+      pf8::launch(a, grid, s);
+      return;
+    }
     auto pf = [&](auto kf) {
       constexpr int KF = decltype(kf)::value;
       pvqk ? p2911::launch<KF>(a, grid, s)

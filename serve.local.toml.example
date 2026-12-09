@@ -27,10 +27,13 @@ weights = "/home/user/models/Ergo-TP4"
 # api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
 # served_name = "Amazon-FMR/Ergo"   # the model name in the API
 # slots = 4                         # requests served at the same time
-# context = 560000                  # tokens a request at most (prompt + output)
+# context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
 # memory_free_gib = 5               # memory left free on each machine after the KV pool
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+# chunk = 4096                      # prompt rows a prefill step
+# prefill_8bit = "int8"             # prompt chunks with 8-bit operands: "int8", "fp8", "off" (as the weights are stored)
+# prefill_attn_fp8 = true           # the full layers' prompt attention in FP8 (false: 16-bit, as the answer's tokens)
 
 # [decode]
 # draft = true                      # speculative decoding with DSpark (false = plain decoding, no drafter loaded)

@@ -396,6 +396,10 @@ struct ExpArgs {
   const half* xg;     // down operand, gathered [T][4][8][1024]
   bf16* yq;           // [P][2048] by pair (the xh memory)
   float* bsq;         // [P][16] by pair
+  uint8_t* xq8;       // prefill_8bit up out (moe.h layouts; bytes): pair (t, k) at xq8 + t·ldq8 + k·PC, member m at + m·ldq8
+  long ldq8;
+  const uint8_t* xg8; // prefill_8bit down operand (plain [T][4][8][PC] / members [P][4][PC])
+  float* raw;         // tests (moe_test_q8_form): y before the output transform, fp32 by pair; null: off
 };
 
 // xh row i = rotation of a pair's row with its expert's suh (CTA = a row, warp = 8 of the 64 blocks): MEM false: row i =
@@ -683,6 +687,10 @@ __global__ void __launch_bounds__(256, 2) k_mm_pf(const ExpArgs a, const int2 mr
 
 // P2950 / P2951 prefill kernels k_pf2 (a fragment of this namespace: it uses the helpers and Mat / MatM above)
 #include "kernels/moe/p2950_pf.cuh"
+// prefill_8bit's kernels k_q8 (the same: a fragment of this namespace, after p2950_pf.cuh)
+#include "kernels/moe/p2952_q8.cuh"
+static_assert(int(exl3::kQ8Int) == kMoeQ8Int && int(exl3::kQ8Fp8) == kMoeQ8Fp8 && moe_q8_piece(kMoeQ8Int) == 1088 &&
+              moe_q8_piece(kMoeQ8Fp8) == 1056, "moe.h prefill_8bit");
 
 // ---- partial sums of squares: CTA = a row. ss[t][k] = tree of the pair's 16 block squares (lane b < 16 holds block b,
 // xor tree 16 … 1); ss[t][8] = Σ sd[t]² (thread j: fmaf chain over sd[8 j + i], i = 0..7; xor tree; warps 0..7 in order)
@@ -868,6 +876,47 @@ template <bool UP>
 void pf2_attr() {
   pf2_attr_nw<UP, 8>(), pf2_attr_nw<UP, 16>();
 }
+
+// prefill_8bit: k_q8 by form, bitrate, CTA shape (warps of the up / the down: 8 or 16 — g_q8_nw_*), the raw probe
+int g_q8_nw_up = 16, g_q8_nw_dn = 8;
+float* g_q8_raw = nullptr;
+template <class Q, bool UP, bool PART, int NW>
+auto q8_kernel(int k2) {
+  if constexpr (UP)
+    return k2 == 4 ? k_q8<Q, 4, true, PART, NW> : k2 == 6 ? k_q8<Q, 6, true, PART, NW> : k_q8<Q, 8, true, PART, NW>;
+  else
+    return k2 == 6 ? k_q8<Q, 6, false, PART, NW> : k_q8<Q, 8, false, PART, NW>;
+}
+template <class Q>
+void q8_attr_q() {
+  for (int k2 : {4, 6, 8}) {
+    for (auto f : {q8_kernel<Q, true, false, 8>(k2), q8_kernel<Q, true, true, 8>(k2)})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8Shape<true, 8>::kSmem));
+    for (auto f : {q8_kernel<Q, true, false, 16>(k2), q8_kernel<Q, true, true, 16>(k2)})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8Shape<true, 16>::kSmem));
+    if (k2 == 4) continue;
+    for (auto f : {q8_kernel<Q, false, false, 8>(k2), q8_kernel<Q, false, true, 8>(k2)})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8Shape<false, 8>::kSmem));
+    for (auto f : {q8_kernel<Q, false, false, 16>(k2), q8_kernel<Q, false, true, 16>(k2)})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8Shape<false, 16>::kSmem));
+  }
+}
+// grid (column blocks, the plan's 64-row items); wm as launch_pf2
+template <class Q, bool UP, bool PART>
+void launch_q8_f(int k2, int items, cudaStream_t s, const ExpArgs& a, int2 mr, const bf16* y, int wm) {
+  const int nq = UP ? IQ : HQ;
+  if ((UP ? g_q8_nw_up : g_q8_nw_dn) == 16)
+    launch(q8_kernel<Q, UP, PART, 16>(k2), dim3(nq / 512, items), dim3(512), size_t(Q8Shape<UP, 16>::kSmem), s, a, mr,
+           y, wm);
+  else
+    launch(q8_kernel<Q, UP, PART, 8>(k2), dim3(nq / 256, items), dim3(256), size_t(Q8Shape<UP, 8>::kSmem), s, a, mr, y,
+           wm);
+}
+template <bool UP, bool PART>
+void launch_q8(int fm, int k2, int items, cudaStream_t s, const ExpArgs& a, int2 mr, const bf16* y, int wm) {
+  if (fm == kMoeQ8Fp8) launch_q8_f<exl3::Q8F, UP, PART>(k2, items, s, a, mr, y, wm);
+  else launch_q8_f<exl3::Q8I, UP, PART>(k2, items, s, a, mr, y, wm);
+}
 // grid (column blocks, the plan's 64-row items); wm: where k_pf2 waits on its predecessor (0 first, 1 before the
 // operand, 2 at the end)
 template <bool UP, bool PART>
@@ -944,6 +993,7 @@ MoeScratch* moe_scratch(int max_rows) {
                    k_mm_pf<6, false, 1>, k_mm_pf<8, false, 1>})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemPf));
     pf2_attr<false>(), pf2_attr<true>();
+    q8_attr_q<exl3::Q8I>(), q8_attr_q<exl3::Q8F>();
     attr = true;
   }
   return s;
@@ -975,6 +1025,10 @@ void moe_test_pf_form(int nw_up, int nw_dn, int fl) {
   if ((nw_up != 8 && nw_up != 16) || (nw_dn != 8 && nw_dn != 16) || (fl & ~6))
     qlog::fail("moe", "pf form: %d / %d warps, flags %d", nw_up, nw_dn, fl);
   g_pf_nw_up = nw_up, g_pf_nw_dn = nw_dn, g_pf_fl = fl;
+}
+void moe_test_q8_form(int nw_up, int nw_dn, float* raw) {
+  if ((nw_up != 8 && nw_up != 16) || (nw_dn != 8 && nw_dn != 16)) qlog::fail("moe", "q8 form: %d / %d warps", nw_up, nw_dn);
+  g_q8_nw_up = nw_up, g_q8_nw_dn = nw_dn, g_q8_raw = raw;
 }
 int moe_test_pf_occ(int nw) {
   int n = 0;
@@ -1156,6 +1210,57 @@ void moe_down_part(const MoeW& W, MoeScratch* sc, const half* xgm, int T, int m0
   }
   launch(W.k2d == 6 ? k_mm_pf<6, false, 1> : k_mm_pf<8, false, 1>, dim3(HQ / 256, max_items(T, false)),
          dim3(256), size_t(kSmemPf), s, a, make_int2(m0, m1));
+}
+
+// ---- prefill_8bit ----
+namespace {
+void q8_check(int fm) {
+  if (fm != kMoeQ8Int && fm != kMoeQ8Fp8) qlog::fail("moe", "prefill_8bit form %d", fm);
+}
+void q8_ptr(const void* p, long ld, long need, const char* what) {
+  if ((reinterpret_cast<uintptr_t>(p) & 15) || ld < need || ld % 16)
+    qlog::fail("moe", "%s: %p, ld %ld (16-byte aligned, ≥ %ld, a multiple of 16)", what, p, ld, need);
+}
+}  // namespace
+void moe_up8(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, int T, int fm, uint8_t* xq, long ldq,
+             cudaStream_t s) {
+  if (T <= 0) return;
+  check(W, sc, T, false);
+  q8_check(fm);
+  q8_ptr(xq, ldq, 8L * moe_q8_piece(fm), "up8");
+  ExpArgs a = args(W, sc, ids);
+  a.xq8 = xq, a.ldq8 = ldq, a.raw = g_q8_raw;
+  launch_q8<true, false>(fm, W.k2u, max_items(T, false), s, a, make_int2(0, 0), y, 0);  // the first launch after the plan
+}
+void moe_down8(const MoeW& W, MoeScratch* sc, const uint8_t* xg, int T, int fm, cudaStream_t s) {
+  if (T <= 0) return;
+  check(W, sc, T, false);
+  q8_check(fm);
+  q8_ptr(xg, moe_q8_row(fm), moe_q8_row(fm), "down8");
+  ExpArgs a = args(W, sc, nullptr);
+  a.xg8 = xg, a.raw = g_q8_raw;
+  launch_q8<false, false>(fm, W.k2d, max_items(T, false), s, a, make_int2(0, 0), nullptr, 1);  // xg: the previous launch's
+}
+void moe_up_part8(const MoeW& W, MoeScratch* sc, int T, int m0, int m1, int fm, uint8_t* xm, long ldm, cudaStream_t s) {
+  if (T <= 0) return;
+  check(W, sc, T, false);
+  part_check(T, m0, m1);
+  q8_check(fm);
+  q8_ptr(xm, ldm, moe_q8_piece(fm), "up_part8");
+  if (!sc->y) qlog::fail("moe", "up_part8: no moe_up_rot before it (its y and ids)");
+  ExpArgs a = args(W, sc, sc->yids);
+  a.xq8 = xm, a.ldq8 = ldm, a.raw = g_q8_raw;
+  launch_q8<true, true>(fm, W.k2u, max_items(T, false), s, a, make_int2(m0, m1), sc->y, sc->nup++ ? 2 : 0);
+}
+void moe_down_part8(const MoeW& W, MoeScratch* sc, const uint8_t* xgm, int T, int m0, int m1, int fm, cudaStream_t s) {
+  if (T <= 0) return;
+  check(W, sc, T, false);
+  part_check(T, m0, m1);
+  q8_check(fm);
+  q8_ptr(xgm, 4L * moe_q8_piece(fm), 4L * moe_q8_piece(fm), "down_part8");
+  ExpArgs a = args(W, sc, nullptr);
+  a.xg8 = xgm, a.raw = g_q8_raw;
+  launch_q8<false, true>(fm, W.k2d, max_items(T, false), s, a, make_int2(m0, m1), nullptr, sc->ndn++ ? 2 : 1);
 }
 
 void moe_ss(MoeScratch* sc, const bf16* sd, long lsd, int T, float* ss, cudaStream_t s) {

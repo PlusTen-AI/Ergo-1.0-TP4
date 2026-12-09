@@ -41,11 +41,12 @@ size_t moe_shared_ws_bytes(const MoeSharedW& SW, int max_rows) {
   return std::max(exl3_ws_bytes(SW.up, max_rows), exl3_ws_bytes(SW.down, max_rows));
 }
 
-void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, bool dec, bf16* sa, long lsa, void* ws, cudaStream_t s) {
+void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, Exl3Kind kind, bf16* sa, long lsa, void* ws,
+                   cudaStream_t s) {
   if (T <= 0) return;
   shapes(SW);
   if (lsa < kMoeSIQ || lsa % 8) qlog::fail("moe", "shared up: lsa %ld", lsa);
-  exl3_linear(SW.up, dec ? kExl3Dec : kExl3Prefill, y, T, kMoeH, sa, s, ws, int(lsa));
+  exl3_linear(SW.up, kind, y, T, kMoeH, sa, s, ws, int(lsa));
   const size_t n8 = size_t(T) * kMoeSIQ / 8;
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -54,12 +55,12 @@ void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, bool dec, bf16* s
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_relu2, sa, lsa, T));
 }
 
-void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, bool dec, bf16* sd, long lsd, void* ws,
+void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, Exl3Kind kind, bf16* sd, long lsd, void* ws,
                      cudaStream_t s) {
   if (T <= 0) return;
   shapes(SW);
   if (lsa < kMoeSI || lsa % 4 || lsd < kMoeHQ || lsd % 4) qlog::fail("moe", "shared down: lsa %ld, lsd %ld", lsa, lsd);
-  exl3_linear(SW.down, dec ? kExl3Dec : kExl3Prefill, sa, T, int(lsa), sd, s, ws, int(lsd));
+  exl3_linear(SW.down, kind, sa, T, int(lsa), sd, s, ws, int(lsd));
 }
 
 }  // namespace PLUS_NS

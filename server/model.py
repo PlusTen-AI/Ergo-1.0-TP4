@@ -118,11 +118,18 @@ def verify_note(S):
 
 def init_extra(S):
     """init's cfg.extra: draft_dir — the 4-bit drafter's folder (tools/draft_q4.py) as the engine sees it: [model]
-    draft_dir, or empty = <the checkpoint>/draft (beside the rank's files). S None (tests): /models/Ergo-dspark-q4."""
+    draft_dir, or empty = <the checkpoint>/draft (beside the rank's files). S None (tests): /models/Ergo-dspark-q4.
+    (server.prefill_8bit reaches the engine in the same extra: the common server adds it.)"""
     if S is None:
         return {"draft_dir": "/models/Ergo-dspark-q4"}
     d = S.get("model", {}).get("draft_dir", "")
     return {"draft_dir": d or f"/models/{os.path.basename(S['paths']['weights'].rstrip('/'))}/draft"}
+
+
+# server.prefill_8bit forms this engine has: the EXL3 linears and the routed experts in either (fmt_exl3.cuh)
+PREFILL_8BIT = ("int8", "fp8")
+# server.prefill_attn_fp8: the full layers' prompt attention over the FP8 cache with q and p as e4m3 (kernels/attn)
+PREFILL_ATTN_FP8 = True
 
 
 # memory: the start check reads MemAvailable (GB10's CUDA reclaims the page cache), kvguard / /health / mem_free too

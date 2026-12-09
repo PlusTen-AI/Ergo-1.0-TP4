@@ -64,6 +64,8 @@
 // Patches (P2950–2959 this family's): P2950 moe_pf_swap — the prefill kind's up / down kernels (p2950_pf.cuh: the
 // decoded tile as the MMA's A, 8-row groups of pairs as B, the up's rotation on the staged y rows; same chains, same
 // bits; also for P4500's member ranges). The model's P4500 moe_pf_ag calls the member-range entries below.
+// Setting (not a patch): prefill_8bit — the prefill kind's up / down with 8-bit weights and activations (p2952_q8.cuh,
+// "prefill_8bit" below; lossy, other bits), the down operand and its all-gather as 8-bit pieces.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -182,6 +184,34 @@ void moe_down(const MoeW& W, MoeScratch* sc, const half* xg, int T, bool dec, cu
 void moe_up_rot(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, int T, cudaStream_t s);
 void moe_up_part(const MoeW& W, MoeScratch* sc, int T, int m0, int m1, half* xm, long ldm, cudaStream_t s);
 void moe_down_part(const MoeW& W, MoeScratch* sc, const half* xgm, int T, int m0, int m1, cudaStream_t s);
+
+// ---- prefill_8bit (lossy, a model setting — not a patch; the prefill kind only; p2952_q8.cuh) --------------------------
+// The routed up / down with 8-bit weights and activations, fmt_exl3.cuh "8-bit forms" (fm: kMoeQ8Int = Q8I, kMoeQ8Fp8 =
+// Q8F), in P2950's form (the decoded tile as the MMA's A, 8-row groups of pairs as B, 64-row items of the same plan):
+//   up    x = H128(y · suh_up[e]) · 2^-3.5 in fp32 on the staged rows (no fp16 step) → per (row, 128-block) amax → the
+//         8-bit operand + s (+ Z = Σ zs, int8) in shared memory; per 128-block the 4 k32 MMAs from 0, F = fmaf(s, acc, F);
+//         y = Q::out(F, Z), then up_finish's math (svh_up, bf16, relu², bf16, suh_down, H128, · 2^-3.5) in fp32 → the down's
+//         operand as 8 bits: per (pair, 128-block) amax → bytes in q8_slot order + s (+ zs = s · Σq, int8)
+//   down  reads those bytes as they are (no quantization), F per 128-block over the 32 blocks, Z = the 32 zs in block
+//         order; y = Q::out(F, Z), then dn_finish (unchanged: yq, the block squares)
+// A pair's down operand from one rank ("piece", moe_q8_piece bytes): 1024 operand bytes (8 blocks of 128 in q8_slot
+// order) | 8 fp32 s | int8 only: 8 fp32 zs — 1088 B (int8) / 1056 B (fp8, no zero-point term), against 2048 B of fp16.
+//   plain (moe_up8 / moe_down8)   a token's row = [rank r][slot k] pieces: rank r's 8 pieces back to back at r · 8 PC
+//                                 (row stride 32 PC); moe_up8 writes pair (t, k) at xq + t · ldq + k · PC (xq: e.g. rank
+//                                 r's piece of the row in place, ldq = 32 PC)
+//   members (P4500 *_part8)       member m's row = its 4 ranks' pieces back to back (4 PC; rank r at r · PC); up_part8
+//                                 writes member m at xm + m · ldm (e.g. xgm + r · PC, ldm = 4 PC)
+// The same per-row bits in either layout, at any T, in any member partition (the quantization is per row and block, the
+// sums per row: batch invariant, deterministic); not equal to the A16 bits. moe_up_rot starts a *_part8 chain as for the
+// A16 parts (the same waits). The decode kind never runs these.
+enum MoeQ8 : int { kMoeQ8Int = 0, kMoeQ8Fp8 = 1 };  // = fmt_exl3.cuh exl3::Q8Form
+constexpr int moe_q8_piece(int fm) { return fm == kMoeQ8Fp8 ? 1056 : 1088; }  // PC: bytes of a pair's rank piece
+constexpr long moe_q8_row(int fm) { return 32L * moe_q8_piece(fm); }          // bytes of a gathered token row (plain)
+void moe_up8(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, int T, int fm, uint8_t* xq, long ldq,
+             cudaStream_t s);
+void moe_down8(const MoeW& W, MoeScratch* sc, const uint8_t* xg, int T, int fm, cudaStream_t s);
+void moe_up_part8(const MoeW& W, MoeScratch* sc, int T, int m0, int m1, int fm, uint8_t* xm, long ldm, cudaStream_t s);
+void moe_down_part8(const MoeW& W, MoeScratch* sc, const uint8_t* xgm, int T, int m0, int m1, int fm, cudaStream_t s);
 // 5. The partial sums of squares: the scratch's block squares + sd bf16 [T, lsd] (columns 0 … 2047) → ss [T][12] fp32
 // (layout above; 16-byte aligned) — then the model's fp32 all-reduce of ss (T·12 floats, in place).
 void moe_ss(MoeScratch* sc, const bf16* sd, long lsd, int T, float* ss, cudaStream_t s);
@@ -194,9 +224,12 @@ void moe_combine(const MoeW& W, const float* snorm, MoeScratch* sc, const float*
 // stream, reserved at load). up: saq = bf16(relu(bf16(y @ up))²) → sa bf16 [T, lsa] columns 0 … 2047 (may be this
 // rank's piece of the AG target: sa + 2048 r, lsa 8192). down: sa bf16 [T, lsa] (all 8192 columns, gathered) →
 // sd bf16 [T, lsd] columns 0 … 2047.
+// kind: the dense library's step kind (kExl3Dec; a prompt chunk kExl3Prefill, or kExl3Prefill8 / kExl3PrefillF8 under
+// prefill_8bit).
 size_t moe_shared_ws_bytes(const MoeSharedW& SW, int max_rows);
-void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, bool dec, bf16* sa, long lsa, void* ws, cudaStream_t s);
-void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, bool dec, bf16* sd, long lsd, void* ws,
+void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, Exl3Kind kind, bf16* sa, long lsa, void* ws,
+                   cudaStream_t s);
+void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, Exl3Kind kind, bf16* sd, long lsd, void* ws,
                      cudaStream_t s);
 
 // ---- tests ---------------------------------------------------------------------------------------------------------
@@ -221,5 +254,9 @@ void moe_test_router_warps(int w);
 // 2 no input rotation, 4 no weight loads) for tests, and the resident CTAs an SM of a shape (up, K 3)
 void moe_test_pf_form(int nw_up, int nw_dn, int fl);
 int moe_test_pf_occ(int nw);
+// prefill_8bit's CTA shapes (warps of the up / the down: 8 or 16) and its raw probe: raw non-null — the *8 kernels store
+// y = Q::out(F, Z) fp32 (before the output transform) at raw + p · (1024 up / 2048 down) + column (by pair) instead of
+// finishing (tests; null: off)
+void moe_test_q8_form(int nw_up, int nw_dn, float* raw);
 
 }  // namespace PLUS_NS

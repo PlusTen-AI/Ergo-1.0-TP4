@@ -40,12 +40,13 @@ void set_shared(int r, torch::Tensor ut, torch::Tensor us, torch::Tensor uv, tor
   const int64_t need = int64_t(ns::moe_shared_ws_bytes(g_sw[r], max_rows));
   if (!g_ws.defined() || g_ws.numel() < need) g_ws = torch::empty({need}, ut.options().dtype(torch::kUInt8));
 }
+ns::Exl3Kind kind(bool dec) { return dec ? ns::kExl3Dec : ns::kExl3Prefill; }
 void up_into(int r, torch::Tensor y, bool dec, torch::Tensor sa, int64_t lsa) {
-  ns::moe_shared_up(g_sw[r], reinterpret_cast<const ns::bf16*>(y.data_ptr()), int(y.size(0)), dec,
+  ns::moe_shared_up(g_sw[r], reinterpret_cast<const ns::bf16*>(y.data_ptr()), int(y.size(0)), kind(dec),
                     reinterpret_cast<ns::bf16*>(sa.data_ptr()), lsa, g_ws.data_ptr(), cur());
 }
 void down_into(int r, torch::Tensor sa, bool dec, torch::Tensor sd) {
-  ns::moe_shared_down(g_sw[r], reinterpret_cast<const ns::bf16*>(sa.data_ptr()), sa.size(1), int(sa.size(0)), dec,
+  ns::moe_shared_down(g_sw[r], reinterpret_cast<const ns::bf16*>(sa.data_ptr()), sa.size(1), int(sa.size(0)), kind(dec),
                       reinterpret_cast<ns::bf16*>(sd.data_ptr()), sd.size(1), g_ws.data_ptr(), cur());
 }
 // W' [in, out] fp16 of rank r's up (0) / down (1) quarter as the dense kernels decode it

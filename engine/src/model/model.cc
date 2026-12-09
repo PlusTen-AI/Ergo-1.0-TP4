@@ -315,6 +315,8 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& seqs) const {
 // ---- the engine -----------------------------------------------------------------------------------------------------
 Engine::Engine(const EngineCfg& c) : c_(c) {
   const auto t0 = std::chrono::steady_clock::now();
+  g_prefill8 = c_.prefill8;
+  g_attn_pf_fp8 = c_.prefill_attn8;
   CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, kStackBytes));  // (local memory: stack × every resident thread)
   if (c_.world != kWorld) qlog::fail("engine", "world %d: this engine runs on %d ranks (server/model.py WORLDS)", c_.world, kWorld);
   if (c_.max_rows > kCall) qlog::fail("engine", "max_rows %d > %d", c_.max_rows, kCall);
@@ -607,6 +609,27 @@ void Engine::build_program() {
     // the scratch holds the last call's plan — the plan again from all the step's ids (an integer grouping: the
     // experts' bits do not depend on it). Eager / decode: the router's own plan over the same rows.
     if (!lanes_.empty()) moe_plan_ids(l.moe, moe_sc_, at(rid_, c.r0, kTopK), c.n, !pf_, c.s);
+    const int fm = moe_q8(pf_);
+    if (fm >= 0) {  // prefill_8bit: the down operand as 8-bit pieces (moe.h), PC bytes a pair's rank piece
+      const long pcb = moe_q8_piece(fm);
+      uint8_t* xg = reinterpret_cast<uint8_t*>(xg_) + size_t(c.r0) * moe_q8_row(fm);
+      if (pfg_) {  // P4500's ranges as below; a member's row = its 4 pieces (4 PC)
+        l_up_rot(l, moe_sc_, at(y_, c.r0, kHidden), at(rid_, c.r0, kTopK), c.n, c.s);
+        for (int g = 0; g < pfg_; g++) {
+          const int m0 = pfg_m(c.n, g), m1 = pfg_m(c.n, g + 1);
+          pfg_tk_[g] = -1;
+          if (m1 <= m0) continue;
+          l_up_part8(l, moe_sc_, c.n, m0, m1, fm, xg + size_t(rk) * pcb, 4 * pcb, c.s);
+          const AgPiece pc{xg + size_t(m0) * 4 * pcb + size_t(rk) * pcb, xg + size_t(m0) * 4 * pcb, 4 * pcb, 4 * pcb, 0,
+                           pcb, int(pcb)};
+          pfg_tk_[g] = comm_->all_gather_rows_async(&pc, 1, m1 - m0, c.s);
+        }
+        return;
+      }
+      l_up8(l, moe_sc_, at(y_, c.r0, kHidden), at(rid_, c.r0, kTopK), c.n, fm, xg + size_t(rk) * 8 * pcb,
+            moe_q8_row(fm), c.s);
+      return;
+    }
     if (pfg_) {  // P4500: range by range, each range's all-gather (xg by member: [8 n][4096]) under the next one's up
       half* xg = at(xg_, c.r0, kMoeXg);
       const long lb = long(kMoeI) * 2;  // bytes a member row
@@ -633,11 +656,12 @@ void Engine::build_program() {
   up.coll.writes = {bXG};
   up.coll.custom = [=](const PCtx& c, PComm& cm, bool async) {
     if (pfg_) return -1;  // P4500: moe.up's run gathered xg range by range (moe.ss joins them)
-    const long lx = long(kMoeXg) * 2, ls = long(kSharedInter) * 2;  // bytes a row
-    half* xg = at(xg_, c.r0, kMoeXg);
+    const int fm = moe_q8(pf_);  // prefill_8bit: a token's row = 4 rank pieces of 8 PC bytes (moe.h)
+    const long lx = fm >= 0 ? moe_q8_row(fm) : long(kMoeXg) * 2, ls = long(kSharedInter) * 2;  // bytes a row
+    uint8_t* xg = reinterpret_cast<uint8_t*>(xg_) + size_t(c.r0) * lx;
     bf16* sa = at(sa_, c.r0, kSharedInter);
     AgPiece pc[2];
-    pc[0] = AgPiece{xg + size_t(rk) * kMoeXq, xg, lx, lx, 0, lx / kWorld, int(lx / kWorld)};
+    pc[0] = AgPiece{xg + size_t(rk) * (lx / kWorld), xg, lx, lx, 0, lx / kWorld, int(lx / kWorld)};
     pc[1] = AgPiece{sa + size_t(rk) * kSharedR, sa, ls, ls, 0, ls / kWorld, int(ls / kWorld)};
     return cm.gather_rows(pc, lanes_.empty() ? 2 : 1, c.n, c.s, async);
   };
@@ -650,6 +674,22 @@ void Engine::build_program() {
   POp ss = op("moe.ss", {bXG, bSD}, {bSS}, Rows::kWhole);
   ss.whole_rows = c_.max_rows + kRowSlack;
   ss.run = [=](const PCtx& c) {
+    const int fm = moe_q8(pf_);
+    if (fm >= 0) {  // prefill_8bit: the 8-bit pieces moe.up wrote and gathered
+      const uint8_t* xg = reinterpret_cast<const uint8_t*>(xg_) + size_t(c.r0) * moe_q8_row(fm);
+      if (pfg_) {
+        for (int g = 0; g < pfg_; g++) {
+          const int m0 = pfg_m(c.n, g), m1 = pfg_m(c.n, g + 1);
+          comm_->join(pfg_tk_[g], c.s), pfg_tk_[g] = -1;
+          if (m1 > m0) l_down_part8(lay(c), moe_sc_, xg, c.n, m0, m1, fm, c.s);
+        }
+        chk_stage(c.s, "moe.down", __LINE__);
+        l_ss(moe_sc_, at(sd_, c.r0, kHiddenR), c.n, at(ss_, c.r0, kMoeSsRow), c.s);
+        return;
+      }
+      l_down8(lay(c), moe_sc_, xg, at(sd_, c.r0, kHiddenR), c.n, fm, at(ss_, c.r0, kMoeSsRow), c.s);
+      return;
+    }
     if (pfg_) {  // P4500: each range's down once its all-gather landed (the later ranges' still travelling)
       const half* xg = at(xg_, c.r0, kMoeXg);
       for (int g = 0; g < pfg_; g++) {

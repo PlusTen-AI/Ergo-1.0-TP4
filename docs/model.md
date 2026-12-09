@@ -1,8 +1,8 @@
 # Ergo — what one forward pass computes
 
 The math the engine implements: the target model, the DSpark drafter and the accept rule, the official serving
-techniques. The weights we run are HBP's EXL3 pack (format only, `CLAUDE.md`); everything else here is the model
-maker's behaviour.
+techniques. The weights we run are an EXL3 pack built on HawkBearPig's (format only; README "Weights"); everything
+else here is the model maker's behaviour.
 
 ## Sources
 
@@ -11,7 +11,7 @@ maker's behaviour.
 | checkpoint, official MXFP4 | `hf-Ergo/` (card, config, generation_config, template, index) — `Amazon-FMR/Ergo` | `6c3135eb` |
 | checkpoint, BF16 (template source) | `hf-Ergo-bf16/` (+ tokenizer.json / tokenizer.model / LICENSE.md) — `Amazon-FMR/Ergo-bf16` | `173c7520` |
 | drafter | `hf-Ergo-dspark/` (card, config) — `Amazon-FMR/Ergo-dspark` | `dd6ea892` |
-| weights we run | `HawkBearPig/Ergo-EXL3-3.08bpw` (node A; template, tokenizer and LICENSE identical by sha256) | `dc4d327f` |
+| weights we run | `Plus-Ten/Ergo-EXL3-2.90bpw` = `HawkBearPig/Ergo-EXL3-3.08bpw` (`dc4d327f`) with 23 routed-expert matrices one bit narrower, quantized again from the BF16 release (template, tokenizer and LICENSE identical by sha256) | `4485f26c` |
 | **numerics: vLLM Ergo** (`vllm/models/ergo/`, PR #71117 "Add Ergo support", with the vLLM recipe) | `vllm/` (sparse) | `b338d208` (main 2026-12-06) |
 | transformers Ergo (Amazon + HF; the reference HBP's quantizer ran) | `transformers/` (sparse) | `fbdb715c` (main 2026-12-05) |
 | SGLang Ergo — not in main yet: open PR #54692 "core Day-0 support" | `sglang-pr54692/` (the PR's files) | `f6437e18` (JustinTong0323/sglang) |
@@ -213,6 +213,9 @@ lossless, off in the recipe "Fixed K", `vr:53`), DSpark top-k drafting (`dspark_
 rejection (lossy; never used), synthetic acceptance (benchmarking). FP8 KV is an official option (above). The official
 MXFP4/MXFP8 expert paths round expert **activations** to MXFP8 ("the reference runs its MXFP8 and MXFP4 experts on
 MXFP8 activations", `moe.py:161-163`) — part of those weight formats, not of the model; our EXL3 experts are A16.
+Not official, ours: the `server.prefill_8bit` / `prefill_attn_fp8` settings (on by default in this engine) read prompt
+chunks with 8-bit operands — lossy for the prompt's numbers only, measured as KL (README "8-bit prompt chunks",
+`docs/design.md`); the answer's tokens are A16.
 Transcendentals (`__expf` sigmoid, `rsqrt`) are evaluation choices; ours are free within our fixed order.
 
 ## Where vLLM, transformers and SGLang differ

@@ -122,6 +122,14 @@ py::dict init(const py::dict& cfg) {
   c.kv_pool = k.pool, c.draft = k.draft;
   // cfg.extra (server/model.py init_extra): the drafter's checkpoint folder
   c.draft_dir = k.get("draft_dir", "/models/Ergo-dspark-q4");
+  // and [model] prefill_8bit (lossy 8-bit prompt chunks): "off" | "int8" | "fp8"
+  {
+    const std::string v = k.get("prefill_8bit", "off");
+    if (v != "off" && v != "int8" && v != "fp8") qlog::fail("init", "prefill_8bit \"%s\" (off, int8 or fp8)", v.c_str());
+    c.prefill8 = v == "int8" ? 1 : v == "fp8" ? 2 : 0;
+    const std::string w = k.get("prefill_attn_fp8", "False");  // a Python bool as str
+    c.prefill_attn8 = w == "True" || w == "true" || w == "1";
+  }
   {
     py::gil_scoped_release nogil;
     E = std::make_unique<Engine>(c);
@@ -356,6 +364,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_round_cost", [](const std::vector<float>& ms, int rmax) { E->spec_round_cost(ms, rmax); }, nogil());
   // tests (engine/tests/spec_cal.py): draft_init's gate switched in-process (every rank the same value)
   m.def("set_gate", [](float g) { E->set_gate(g); }, py::arg("gate"));
+  m.def("set_prefill8", [](int mode) { E->set_prefill8(mode); }, py::arg("mode"));  // 0 off, 1 int8, 2 fp8
+  m.def("set_prefill_attn8", [](bool on) { E->set_prefill_attn8(on); }, py::arg("on"));
   m.def("ckpt_on", [] { return E->ckpt_on(); });
   m.def("ckpt_init", [](int n) { E->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return E->ckpt_save(s, id); }, nogil());

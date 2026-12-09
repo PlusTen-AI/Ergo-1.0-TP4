@@ -50,6 +50,8 @@ struct EngineCfg {
   bool kv_pool = false;  // P125: the caches come from a pool sized by kv_pool_init (else ctx positions a slot)
   bool draft = false;    // the DSpark drafter (iface cfg.draft; model/draft.h)
   std::string draft_dir; // its checkpoint (cfg.extra draft_dir: Amazon-FMR/Ergo-dspark)
+  int prefill8 = 0;      // cfg.extra prefill_8bit (server., lossy): 0 off, 1 int8, 2 fp8 (layer.h g_prefill8)
+  bool prefill_attn8 = false;  // cfg.extra prefill_attn_fp8 (server., lossy): FP8 prefill attention (attn.h g_attn_pf_fp8)
 };
 
 class Engine {
@@ -78,6 +80,9 @@ class Engine {
   // P803 conf_gate: > 0 a round verifies a sequence's drafts while Π σ(conf) ≥ gate; < 0 P805 verify_joint — the
   // round's lengths together by spec_round_cost's table; 0 every draft (draft_init's args)
   void set_gate(float g) { gate_ = g; }
+  // prefill_8bit for the next prompt chunks: 0 off, 1 int8, 2 fp8 (tests: in one process; prompt steps are never graphs)
+  void set_prefill8(int mode) { g_prefill8 = mode; }
+  void set_prefill_attn8(bool on) { g_attn_pf_fp8 = on; }  // prefill_attn_fp8 for the next prompt chunks (tests)
   // P805: ms of a whole round [B][rmax + 1] (B = 1 … slots sequences, R = 0 … rmax verify rows) — rank 0's on every
   // rank (a collective: every rank at the same call); empty: none
   void spec_round_cost(const std::vector<float>& ms, int rmax);

@@ -13,6 +13,11 @@
    --dec-vars: its warps forced), prefill 2048 rows at 128K (each prefill form); the step = 16 full + 48 sliding layers
 5. --probe: clock, bf16 mma.sync rate (1 / 2 warps an SP, operands in registers / by ldmatrix), e4m3 → bf16 conversion
    rate; --probe-mix: the MMA rate beside converting / softmax-like warps (P2911's reason)
+6. --fp8 (only this): server.prefill_attn_fp8's full-layer prefill core (attn_pf_fp8.cuh) vs a torch reference of its
+   formula (q8 / p' quantized as the kernel does, the online tile maxima, sums in fp64) on random rows and on exact
+   scores (integer-grid q, K ∈ {0, ±¼}: the kernel's q8 · k8 sums equal the reference's), 4096 == 2 × 2048 bitwise, rel
+   rms vs the bf16 core; the e4m3 MMA's own sums vs exact (probe); ms of a 4096-row chunk @8K / @128K bf16 vs fp8 vs the
+   e4m3 FLOP floor (206 TFLOPS)
   tools/agent.sh attn --gpu python3 engine/tests/test_attn.py      (--build: compile only; --dec / --pf: one kind)"""
 import argparse
 import math
@@ -37,6 +42,8 @@ ap.add_argument("--probe", action="store_true", help="also the GPU's rates: cloc
                 "registers / ldmatrix operands), e4m3 → bf16 conversion")
 ap.add_argument("--probe-mix", action="store_true", help="the probe's MMA rate beside conversion / softmax-like warps")
 ap.add_argument("--dec-vars", action="store_true", help="decode ms also with P2910's warps forced (4 / 5 / 8)")
+ap.add_argument("--fp8", action="store_true", help="only server.prefill_attn_fp8's full-layer prefill core: its formula, "
+                "4096 == 2 × 2048, rel rms vs bf16, ms 4096 rows @8K / @128K")
 a = ap.parse_args()
 a.probe = a.probe or a.probe_mix
 m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/model/patches.cc"], log=a.log)
@@ -158,7 +165,36 @@ void probe(torch::Tensor out, torch::Tensor cyc, int ctas, int warps, int iters,
                                       iters, mode);
 }
 """
-pk = None
+F8PROBE_SRC = r"""
+#include <torch/extension.h>
+// one warp a tile: D = A · B + C by one mma.sync m16n8k32 e4m3 × e4m3 → f32 (A [16][32] row-major, B [8][32] = column
+// n's 32 k, C / D [16][8]) — the MMA's own sums vs the exact ones (test_attn --fp8)
+__global__ void k_f8mma(const uint8_t* A, const uint8_t* B, const float* C, float* D) {
+  const int t = blockIdx.x, lane = threadIdx.x, g = lane >> 2, q = lane & 3;
+  const uint8_t *a = A + t * 512, *b = B + t * 256;
+  const float* c = C + t * 128;
+  float* d = D + t * 128;
+  const uint32_t a0 = *(const uint32_t*)(a + g * 32 + 4 * q), a1 = *(const uint32_t*)(a + (g + 8) * 32 + 4 * q);
+  const uint32_t a2 = *(const uint32_t*)(a + g * 32 + 16 + 4 * q), a3 = *(const uint32_t*)(a + (g + 8) * 32 + 16 + 4 * q);
+  const uint32_t b0 = *(const uint32_t*)(b + g * 32 + 4 * q), b1 = *(const uint32_t*)(b + g * 32 + 16 + 4 * q);
+  float d0 = c[g * 8 + 2 * q], d1 = c[g * 8 + 2 * q + 1], d2 = c[(g + 8) * 8 + 2 * q], d3 = c[(g + 8) * 8 + 2 * q + 1];
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  d[g * 8 + 2 * q] = d0, d[g * 8 + 2 * q + 1] = d1, d[(g + 8) * 8 + 2 * q] = d2, d[(g + 8) * 8 + 2 * q + 1] = d3;
+}
+void f8mma(torch::Tensor A, torch::Tensor B, torch::Tensor C, torch::Tensor D) {
+  k_f8mma<<<A.size(0), 32>>>(A.data_ptr<uint8_t>(), B.data_ptr<uint8_t>(), C.data_ptr<float>(), D.data_ptr<float>());
+}
+"""
+
+
+pk = pm = None
+if a.fp8 or a.build:  # the e4m3 MMA probe (--fp8)
+    from torch.utils import cpp_extension
+    os.makedirs(os.path.join(ext.CACHE, "attn_f8probe"), exist_ok=True)
+    pm = cpp_extension.load_inline("ergo_attn_f8probe", cpp_sources="void f8mma(torch::Tensor A, torch::Tensor B, "
+                                   "torch::Tensor C, torch::Tensor D);", cuda_sources=F8PROBE_SRC, functions=["f8mma"],
+                                   extra_cuda_cflags=ext.FLAGS, build_directory=os.path.join(ext.CACHE, "attn_f8probe"))
 if a.probe or a.build:
     from torch.utils import cpp_extension
     os.makedirs(os.path.join(ext.CACHE, "attn_probe"), exist_ok=True)
@@ -659,6 +695,139 @@ def test_time():
             f"({st / fs:.2f}×)")
 
 
+# ---------------------------------------------------------------------------------------------------- 6. --fp8
+KC1_F = torch.tensor(0.08838834764831845 * 1.4426950408889634, dtype=torch.float32, device=dev)  # fp32(128^-½ · log2 e)
+L448_F = torch.tensor(8.8073549220576, dtype=torch.float32, device=dev)  # attn_pf_fp8.cuh kL448
+PEAK8 = 206e12  # e4m3 m16n8k32 → f32 on GB10 (fmt_exl3.cuh "8-bit forms", measured 12-09)
+
+
+def ref_fp8(t_of, q, K, V, sel):
+    """attn_pf_fp8.cuh's formula in torch on the stored e4m3 K / V (float [ctx, 2, 128]): q8 and c per (row, head) as the
+    kernel (fp32), a = q8 · k8 exact (fp64) → fp32, the 64-key tiles' running maxima m_u = max(m_{u−1}, fl(c · max a)),
+    p' = e4m3(fp32(2^fl(a·c − fl(m_u − log2 448)))), y = Σ p'·2^(m_u − m_last)·v / Σ p'·2^(m_u − m_last) in fp64 (the
+    kernel: ex2.approx, fp32 MMA sums, the α products). t_of(i) = row i's position; → y [len(sel), 2048] float64"""
+    out = []
+    for i in sel:
+        t = t_of(i)
+        nk, ntl = t + 1, t // 64 + 1
+        x = q[i].view(16, 128).float()
+        am = x.abs().amax(-1, keepdim=True)
+        inv = torch.where(am > 0, 448.0 / am, torch.zeros_like(am))
+        c = torch.where(am > 0, (am / 448.0) * KC1_F, torch.ones_like(am))
+        q8 = (x * inv).clamp(-448, 448).to(F8).float()
+        y = torch.empty(16, 128, dtype=torch.float64, device=dev)
+        for g in range(2):
+            Kg, Vg = K[:nk, g].double(), V[:nk, g].double()
+            a32 = (q8[8 * g:8 * g + 8].double() @ Kg.t()).float()  # [8, nk]
+            ap = torch.full((8, ntl * 64), float("-inf"), device=dev)
+            ap[:, :nk] = a32
+            cg = c[8 * g:8 * g + 8]
+            mu = torch.cummax(ap.view(8, ntl, 64).amax(-1) * cg, 1).values  # [8, ntl] fp32
+            msub = (mu - L448_F).repeat_interleave(64, 1)[:, :nk]
+            e = (a32.double() * cg.double() - msub.double()).float()
+            p8 = torch.exp2(e.double()).float().clamp(max=448).to(F8).double()
+            pw = p8 * torch.exp2((mu - mu[:, -1:]).double()).repeat_interleave(64, 1)[:, :nk]
+            y[8 * g:8 * g + 8] = (pw @ Vg) / pw.sum(-1, keepdim=True)
+        out.append(y.reshape(2048))
+    return torch.stack(out)
+
+
+def probe_f8():
+    """the e4m3 MMA's sums (fp32 out) vs the exact ones: random finite e4m3 A, B (|x| < 2), C = 0 and C = ±256"""
+    nt = 4096
+    A8, B8 = rand_rows(nt, 16, 32), rand_rows(nt, 8, 32)
+    Af, Bf = A8.view(F8).double(), B8.view(F8).double()
+    ex, mag = Af @ Bf.transpose(1, 2), Af.abs() @ Bf.abs().transpose(1, 2)
+    out = []
+    for cv in (0.0, 256.0):
+        C = cv * (torch.randint(0, 2, (nt, 16, 8), device=dev).float() * 2 - 1)
+        D = torch.empty(nt, 16, 8, device=dev)
+        pm.f8mma(A8, B8, C, D)
+        torch.cuda.synchronize()
+        e = (D.double() - (ex + C.double())).abs()
+        rel = (e / (mag + C.double().abs())).max().item()
+        same = (D == (ex + C.double()).float()).float().mean().item()
+        out.append(f"C = {'±256' if cv else '0'}: max err {rel:.1e} of Σ|terms| ({100 * same:.1f} % == fp32(exact))")
+    say("probe", "e4m3 mma.sync m16n8k32 sums vs exact (fp32 ulp 6e-8): " + " · ".join(out))
+
+
+def test_pf8():
+    CTX = 10240
+    fc = Full(1, CTX)
+    K, V, rows = gen_kv(0, CTX)
+    fc.write(0, rows)
+    p0, n = 1000, 4096
+    qp = (2 * torch.randn(n, 2048, device=dev)).to(BF)
+    sel = list(range(0, n, 97)) + [n - 1]
+    run = lambda s0, nn, qq: run_core([(0, s0, nn)], qq, True, table=fc.table, kind=1).clone()  # noqa: E731
+
+    def vs_ref(tag, y, yr, lim):  # max err of max |y| (≈ the bf16 rounding of y when the formula holds), mean, == bf16(ref)
+        ys = y[sel].double()
+        mx = yr.abs().max().item()
+        err = (ys - yr).abs().max().item() / mx
+        flo = (yr.to(BF).double() - yr).abs().max().item() / mx
+        mean = (ys - yr).abs().mean().item() / yr.abs().mean().item()
+        eq = (y[sel] == yr.to(BF)).float().mean().item()
+        check(tag, err < lim and not torch.isnan(y.float()).any().item(),
+              f"{len(sel)} rows @{p0}+ vs the torch formula: max err {err:.2e} of max |y| (bf16 rounding of the ref "
+              f"alone {flo:.2e}), mean {mean:.2e}, {100 * eq:.2f} % == bf16(ref)")
+
+    m.fp8(False)
+    y16 = run(p0, n, qp)
+    m.fp8(True)
+    y = run(p0, n, qp)
+    ya, yb = run(p0, 2048, qp[:2048]), run(p0 + 2048, 2048, qp[2048:])
+    # exact scores: q integers −7 … 7 with |q| 7 in every head (inv 64: q8 = 64q) and K ∈ {0, ±0.25}: every partial sum
+    # of q8 · k8 is a multiple of 16 below 2^14 (exact in any accumulator of ≥ 10 bits), so the kernel's a equals the
+    # reference's — what is left is ex2.approx and the P'·V sums (V: the random rows)
+    qi = torch.randint(-7, 8, (n, 16, 128), device=dev).float()
+    qi[:, :, 5] = 7.0
+    qi = qi.to(BF).view(n, 2048)
+    Ki = (torch.randint(-1, 2, (CTX, 2, 128), device=dev) * 0.25).to(F8)
+    rows_i = torch.cat([Ki.view(U8).reshape(CTX, 256), rows[:, 256:]], 1)
+    fc.write(0, rows_i)
+    yi = run(p0, n, qi)
+    fc.write(0, rows)
+    m.fp8(False)
+    vs_ref("pf8 formula exact-a", yi, ref_fp8(lambda i: p0 + i, qi, Ki.float(), V, sel), 4e-3)
+    vs_ref("pf8 formula", y, ref_fp8(lambda i: p0 + i, qp, K, V, sel), 3e-2)
+    check("pf8 bits", same_bits(torch.cat([ya, yb]), y), "4096 chunk == 2 × 2048 (bitwise)")
+    ye = ref_core([(0, p0, n)], qp, lambda sl: (K, V), False, sel)  # exact softmax (fp64) on the stored rows
+
+    def rrms(u, v):
+        return ((u.double() - v.double()).norm() / v.double().norm()).item()
+    say("pf8", f"rel rms: fp8 vs the bf16 core {rrms(y, y16):.3e} (4096 × 2048); vs exact fp64 on the stored rows "
+        f"({len(sel)} rows): fp8 {rrms(y[sel], ye):.3e}, bf16 core {rrms(y16[sel], ye):.3e}")
+
+
+def test_time_pf8():
+    n = 4096
+    for p0 in (8192, 131072):
+        fc = Full(1, p0 + n + 64)
+        fc.fill_rand()
+        q = (2 * torch.randn(n, 2048, device=dev)).to(BF)
+        f = core_fn([(0, p0, n)], q, True, table=fc.table, kind=1)
+        m.fp8(False)
+        t16 = timeit(f)
+        m.fp8(True)
+        t8 = timeit(f)
+        m.fp8(False)
+        keys = n * p0 + n * (n + 1) // 2
+        fl8, fl16 = keys * 8192 / PEAK8 * 1e3, keys * 8192 / PEAK * 1e3
+        say("ms", f"prefill full layer {n} rows @{p0}: bf16 {t16:.3f} ms ({keys * 8192 / t16 / 1e9:.1f} TFLOPS, floor "
+            f"{fl16:.3f} at {PEAK / 1e12:.0f}) · fp8 {t8:.3f} ({keys * 8192 / t8 / 1e9:.1f} TFLOPS) → {t16 / t8:.2f}× · "
+            f"fp8 floor {fl8:.3f} at {PEAK8 / 1e12:.0f} ({t8 / fl8:.2f}×) · 16 full layers {16 * (t16 - t8):.1f} ms less")
+        del fc, f
+        torch.cuda.empty_cache()
+
+
+if a.fp8:
+    test_pf8()
+    probe_f8()
+    if not a.no_time:
+        test_time_pf8()
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
 if not a.dec and not a.pf:
     test_prep()
 test_core()

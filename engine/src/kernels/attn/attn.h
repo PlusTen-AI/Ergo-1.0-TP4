@@ -104,6 +104,15 @@ struct AttnRows {
 // off) — the step graph's key carries it (model.cc)
 int attn_dec_warps(int est);
 
+// server.prefill_attn_fp8 (lossy, off by default): the prefill-kind core of the full layers with q and p as e4m3 and the
+// FP8 cache's K / V straight into e4m3 × e4m3 → f32 MMAs (sliding layers and the decode kind unchanged). Set by the
+// engine (EngineCfg::prefill_attn8; tests: Engine::set_prefill_attn8); prompt steps are never graphs. Its numbers
+// (attn_pf_fp8.cuh): q8 = e4m3(q · 448 / amax) a (row, q head), s = (q8 · k8) · amax / 448 · 128^-½ · log2 e, the same
+// online softmax and tiles, p' = e4m3(448 · ex2(s − m)), O += p'·V and l += Σ p' (the quantized p) in the MMAs' fp32
+// accumulators (·α as the bf16 core); y = bf16(O ⊘ l). Not bit-equal to the bf16 core; a row's bits depend only on its
+// q and keys (batch invariant).
+extern bool g_attn_pf_fp8;
+
 // wqkv's rank output rows (bf16; row r of x at x + r·ldx elements): q [M][2048] (16 heads), k / v [M][256] (2 heads).
 // With one [M][2560] buffer: q = buf, k = buf + 2048, v = buf + 2304, every ld 2560.
 struct AttnIn {
@@ -149,7 +158,7 @@ size_t attn_ws_bytes(int M);
 
 // The core: q = the prep's qo; kvw the prefill-kind sliding rows (null otherwise); y [M][2048] bf16 (ldy).
 //   kAttnDec      chunk partials → ws, then the fold (a second launch, PDL) writes y
-//   kAttnPrefill  y directly (P2905: the turns kernel)
+//   kAttnPrefill  y directly (P2905: the turns kernel; full layers with g_attn_pf_fp8: attn_pf_fp8.cuh)
 void attn_core(const AttnRows& rows, const bf16* q, long ldq, const AttnW& w, const AttnKv& kv, const uint8_t* kvw,
                void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s);
 

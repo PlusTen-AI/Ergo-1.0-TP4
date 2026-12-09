@@ -26,6 +26,15 @@ folder only) to existing rank folders: its files hard-linked into <rank dir>/dra
 sha256'd (and checked against the drafter's own SHA256SUMS when it has one), listed in rank.json "files" as draft/<name>
 (+ "draft": the folder it came from) and SHA256SUMS rewritten. Runs again harmlessly (a link to the same file is kept).
 Stdlib only, no tensor_table.py needed (e.g. python3 - --add-draft … < tools/split_tp4.py on each node).
+
+  python3 tools/split_tp4.py --variant <parent rank dir> <stage dir> <out rank dir> --source <name>
+a rank folder of a variant pack (some layer files quantized again, every other file the parent pack's bytes, e.g. the
+2.90 pack = the 3.08 pack + 23 expert matrices one bit narrower) without splitting the whole pack again: <stage> holds
+this rank's part of the changed files (a --files run of the variant pack, its rank<r>/), the variant's config.json and
+its SHA256SUMS. Those files are hard-linked into <out> (each changed layer file's tensor names and shapes checked
+against the parent's: only trellis widths may differ), every other file hard-linked from <parent>; rank.json = the
+parent's with source <name>, source_sha256sums (the variant's SHA256SUMS digest), variant_of (the parent's source) and
+the files; SHA256SUMS written; the parent's drafter (rank.json "draft") added again as --add-draft does. Stdlib only.
 """
 import hashlib
 import json
@@ -40,7 +49,7 @@ from multiprocessing import Pool
 tt = None  # tools/tensor_table.py (imported by main for a split)
 
 RULES = "ergo-split 2"  # the cut (tools/tensor_table.py's TP rules); a change of them is a new version
-SOURCE = "HawkBearPig/Ergo-EXL3-3.08bpw@dc4d327f"
+SOURCE = "Plus-Ten/Ergo-EXL3-2.90bpw@4485f26c"  # the served pack (serve.model.toml [paths]); --source for another
 SMALL = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json",
          "chat_template.jinja", "LICENSE.md", "README.md")
 PIECE = 64 << 20  # bytes read at once
@@ -235,6 +244,53 @@ def add_draft(src, dirs):
               f"SHA256SUMS {len(rj['files']) + 1} files", flush=True)
 
 
+def st_header(p):
+    with open(p, "rb") as fh:
+        n = struct.unpack("<Q", fh.read(8))[0]
+        return {k: (v["dtype"], v["shape"]) for k, v in json.loads(fh.read(n)).items() if k != "__metadata__"}
+
+
+def variant(parent, stage, out, source):
+    """--variant: a variant pack's rank folder from the parent's rank folder + the staged changed files"""
+    rj = json.load(open(os.path.join(parent, "rank.json")))
+    if os.path.exists(os.path.join(out, "rank.json")):
+        raise SystemExit(f"{out} already has a rank.json")
+    sums = os.path.join(stage, "SHA256SUMS")
+    staged = sorted(f for f in os.listdir(stage) if os.path.isfile(os.path.join(stage, f)) and f != "SHA256SUMS")
+    if not os.path.exists(sums) or "config.json" not in staged:
+        raise SystemExit(f"{stage}: needs the variant's config.json and SHA256SUMS")
+    bad = [f for f in staged if f not in rj["files"]]
+    if bad:
+        raise SystemExit(f"not files of the parent's rank folder: {bad}")
+    for f in staged:
+        if f.endswith(".safetensors"):
+            a, b = st_header(os.path.join(parent, f)), st_header(os.path.join(stage, f))
+            diff = [k for k in set(a) | set(b) if a.get(k) != b.get(k) and not (
+                k.endswith(".trellis") and k in a and k in b and a[k][0] == b[k][0] and a[k][1][:-1] == b[k][1][:-1])]
+            if diff:
+                raise SystemExit(f"{f}: tensors differ from the parent's beyond trellis widths, e.g. {sorted(diff)[:3]}")
+    os.makedirs(out, exist_ok=True)
+    files = {}
+    for f, (n, h) in rj["files"].items():
+        if f.startswith("draft/"):
+            continue
+        src, dst = os.path.join(stage if f in staged else parent, f), os.path.join(out, f)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not os.path.exists(dst):
+            os.link(src, dst)  # (the same file system)
+        if not os.path.samefile(src, dst):
+            raise SystemExit(f"{dst} exists and is not {src}")
+        files[f] = [os.path.getsize(dst), sha_file(dst)] if f in staged else [n, h]
+    new = {k: v for k, v in rj.items() if k != "draft"}
+    new.update(source=source, source_sha256sums=sha_file(sums), variant_of=rj["source"], files=dict(sorted(files.items())))
+    write_sums(out, new)
+    print(f"[split] {out}: rank {new['rank']} of {new['world']} · {len(staged)} files of {stage} (changed: "
+          f"{sum(1 for f in staged if f.endswith('.safetensors'))} layer files) · {len(files) - len(staged)} linked from "
+          f"{parent} · {sum(v[0] for v in files.values()) / 2**30:.2f} GiB", flush=True)
+    if rj.get("draft"):
+        add_draft(rj["draft"], [out])
+
+
 def main():
     global tt
     args = sys.argv[1:]
@@ -242,6 +298,10 @@ def main():
         if len(args) < 3:
             raise SystemExit(__doc__)
         return add_draft(args[1], args[2:])
+    if args and args[0] == "--variant":
+        if len(args) != 6 or args[4] != "--source":
+            raise SystemExit(__doc__)
+        return variant(*(os.path.abspath(x) for x in args[1:4]), args[5])
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import tensor_table as tt  # noqa: E402
     opt = {"--world": "4", "--ranks": "", "--jobs": "6", "--files": "", "--source": SOURCE}

@@ -65,7 +65,13 @@ void load_layer(const Weights& w, int i, Layer& l, const float* next_attn_norm, 
                 cudaStream_t s);
 
 // ---- the layer's calls (rows already offset to the call's first row; pf: a prefill-kind step) ----------------------
-inline int exl3_kind(bool pf) { return pf ? kExl3Prefill : kExl3Dec; }
+// prefill_8bit ([model] prefill_8bit, lossy): a prompt chunk's EXL3 linears and routed experts with 8-bit weights and
+// activations (fmt_exl3.cuh "8-bit forms"): 0 off (A16), 1 int8 (Q8I), 2 fp8 (Q8F); the engine sets it from EngineCfg
+// (tests: Engine::set_prefill8)
+extern int g_prefill8;
+inline int exl3_kind(bool pf) {
+  return !pf ? kExl3Dec : g_prefill8 == 1 ? kExl3Prefill8 : g_prefill8 == 2 ? kExl3PrefillF8 : kExl3Prefill;
+}
 // x [M][8192] → qkv [M][2560]
 void l_qkv(const Layer& l, const bf16* x, int M, bf16* qkv, bool pf, void* ws, cudaStream_t s);
 // prep + core (+ ring store, prefill sliding): qkv → o [M][2048]; q normed in place in qkv
@@ -95,6 +101,15 @@ void l_down(const Layer& l, MoeScratch* sc, const half* xg, const bf16* sd, int 
 void l_up_rot(const Layer& l, MoeScratch* sc, const bf16* y, const int* ids, int M, cudaStream_t s);
 void l_up_part(const Layer& l, MoeScratch* sc, int M, int m0, int m1, half* xm, long ldm, cudaStream_t s);
 void l_down_part(const Layer& l, MoeScratch* sc, const half* xgm, int M, int m0, int m1, cudaStream_t s);
+// prefill_8bit: the routed experts' 8-bit form of a prompt chunk (moe.h kMoeQ8Int / kMoeQ8Fp8), −1: A16 (decode kinds,
+// or off). The *8 calls are l_up / l_down / l_up_part / l_down_part with the down operand as 8-bit pieces (moe.h
+// "prefill_8bit" layouts: xq / xm bytes, ldq / ldm in bytes)
+inline int moe_q8(bool pf) { return pf && (g_prefill8 == 1 || g_prefill8 == 2) ? g_prefill8 - 1 : -1; }
+void l_up8(const Layer& l, MoeScratch* sc, const bf16* y, const int* ids, int M, int fm, uint8_t* xq, long ldq,
+           cudaStream_t s);
+void l_down8(const Layer& l, MoeScratch* sc, const uint8_t* xg, const bf16* sd, int M, int fm, float* ss, cudaStream_t s);
+void l_up_part8(const Layer& l, MoeScratch* sc, int M, int m0, int m1, int fm, uint8_t* xm, long ldm, cudaStream_t s);
+void l_down_part8(const Layer& l, MoeScratch* sc, const uint8_t* xgm, int M, int m0, int m1, int fm, cudaStream_t s);
 void l_ss(MoeScratch* sc, const bf16* sd, int M, float* ss, cudaStream_t s);
 // the all-reduced ss, yq (sc), sd, ids, wts → m's quarter (row stride ldm: e.g. its piece of m [M][8192] in place)
 void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, const int* ids, const float* wts, int M,

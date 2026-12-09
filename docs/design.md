@@ -4,13 +4,14 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 ## Precision: the pack's own
 
-The served weights are HawkBearPig's EXL3 quantization of Amazon's BF16 release (the pack, its commit and its bits:
-[README](../README.md#weights)): every linear an EXL3 trellis with the mul1 codebook — the routed experts at the
-pack's per-layer widths (its `config.json`), attention, the shared expert, dense layer 0 and the head wider — and every
-other tensor the original's bytes. The engine runs them as stored, with 16-bit activations (A16): no activation is
-quantized. **The K/V cache of the 16 full-attention layers is FP8 E4M3** (unit scale), the official vLLM recipe's
-setting (`--kv-cache-dtype fp8`, the sliding layers skipped); the 48 sliding layers keep their rings in bf16, as the
-recipe does.
+The served weights are an EXL3 quantization of Amazon's BF16 release built on HawkBearPig's (the pack, its commit and
+its bits: [README](../README.md#weights)): every linear an EXL3 trellis with the mul1 codebook — the routed experts at
+the pack's per-layer widths (its `config.json`), attention, the shared expert, dense layer 0 and the head wider — and
+every other tensor the original's bytes. The engine runs them as stored, with 16-bit activations (A16) for every
+answer token (decode, verify rows, drafts); prompt chunks take 8-bit operands by default, a lossy setting
+([8-bit prompt chunks](#8-bit-prompt-chunks-a-lossy-setting)). **The K/V cache of the 16 full-attention layers is FP8
+E4M3** (unit scale), the official vLLM recipe's setting (`--kv-cache-dtype fp8`, the sliding layers skipped); the 48
+sliding layers keep their rings in bf16, as the recipe does.
 
 | tensors | stored | how they run |
 |---|---|---|
@@ -27,6 +28,38 @@ whatever else is in the step (K splits by shape only, fixed attention key chunks
 counting sort, no float atomics). Decode, verify rows, copy rounds and cache reuse therefore give the same bits for the
 same token. Prefill kernels may sum in their own order: the same rounding points, deterministic, batch- and
 chunk-size-invariant, but not decode's last bits; they are held to the reference gate instead (below).
+
+## 8-bit prompt chunks (a lossy setting)
+
+Two common settings, off in the common `serve.toml` and on in Ergo's `serve.model.toml`; the server refuses a form
+the model does not offer (`server/model.py` `PREFILL_8BIT`, `PREFILL_ATTN_FP8`) and the ready line names them. They
+change only prompt chunks: decode, verify rows, copy rounds and drafts run the A16 kernels above, and see the prompt
+through its K/V cache.
+
+- **`server.prefill_8bit = "int8"`** (or `"fp8"`): every EXL3 linear (`kernels/exl3/q8_pf.cuh`, kinds
+  `kExl3Prefill8` / `kExl3PrefillF8`) and the routed experts' up and down (`kernels/moe/p2952_q8.cuh`) on the 8-bit
+  tensor cores (`mma.m16n8k32`, twice the f16 rate on GB10). The weights: each mul1 codebook value in its int8 form,
+  q = ((byte sum + 2) >> 2) − 128 and v ≈ kQ8A · q + kQ8B (`"fp8"`: e4m3 of the fp16 value) — the common
+  `kernels/expert/fmt_exl3.cuh` "8-bit forms" (policies `Q8I` / `Q8F`). The activations: the input rotated in fp32 as
+  the format does, then per row and 128-value block its amax → a scale s, q = rint(x / s) (int8 also keeps the
+  block's Σq for the codebook's offset kQ8B). Each 128-block's products are summed exactly (s32 for int8) from zero,
+  F = fmaf(s, float(acc), F) in block order, the int8 offset term added once, then the format's output transform as in
+  A16. The MoE down's operand is
+  made 8-bit in the up's epilogue and all-gathered as such: a rank's piece of a pair 1,024 bytes + 8 scales (+ 8 offset
+  sums for int8) = 1,088 B (fp8 1,056 B) instead of 2,048 B fp16. The shared expert's and every other linear's
+  activations are quantized by a pass before the GEMM.
+- **`server.prefill_attn_fp8 = true`**: the 16 full layers' prompt attention (`kernels/attn/attn_pf_fp8.cuh`) reads
+  the FP8 cache's K and V as they are and takes q as e4m3 per (row, head) scaled to 448 / amax; the scores in fp32,
+  the online softmax as the bf16 core, the weights p scaled so the row's largest is e4m3's 448 and rounded to e4m3,
+  P·V and the row sum l through the same e4m3 MMAs (l sums the rounded p, so the weights still sum to 1). The 48
+  sliding layers (window 512) are unchanged.
+
+Deterministic and batch-invariant as the A16 kernels (a row alone and inside a 4,096-row chunk give the same bits;
+the expert ranges of P4500 the same as one call). Their unit tests hold each against an exact reference of its own
+formula (the integer sums in fp64); the model-level loss is measured, not gated: the KL of the next-token
+distributions at prompt positions against the same prompt read A16 ([engine/tests/tp4_q8kl.py](../engine/tests/tp4_q8kl.py);
+the table: [README](../README.md#8-bit-prompt-chunks)) — int8 + FP8 attention 0.0087 over 2K-token rows, 0.0120 at
+the end of a 55K prompt; a 4,096-row chunk 1.14× / 1.24× faster at position 0 / 128K.
 
 ## TP = 4
 
@@ -76,8 +109,8 @@ bit for bit) — with `rank.json` (rank, world, source, rules, the files with th
 (its files hold that rank's part already); `cluster.weights_on = "rank"` makes `./start.sh check` compare each node's
 folder with its `rank.json` (its rank, one source and rules on all).
 
-Growing caches per token on one rank: 8 KiB (16 full layers × 2 KV heads × K, V × 128 B in FP8) — a 560,000-token
-request takes 4.3 GiB of each node's pool. From the same pool as a slot grows, at most 147 MiB a rank: the 48
+Growing caches per token on one rank: 8 KiB (16 full layers × 2 KV heads × K, V × 128 B in FP8) — a 1,048,576-token
+request takes 8.0 GiB of each node's pool. From the same pool as a slot grows, at most 147 MiB a rank: the 48
 sliding layers' rings (576 rows × 1 KiB bf16: 27 MiB) and the drafter's 5 rings (32,896 rows × 768 B: K e4m3 ‖ V
 bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
 
@@ -110,7 +143,7 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
 ## Scheduler (`server/scheduler.py`)
 
 - Slots (`server.slots`): each running request holds one; prompts are read in `server.chunk`-row prefill chunks
-  (2,048 here; optionally in `decode_chunk` pieces between decode rounds), one prompt at a time.
+  (4,096 here; optionally in `decode_chunk` pieces between decode rounds), one prompt at a time.
 - Decode is a speculative round over every decoding sequence: the drafts for each (made at the end of the previous
   round) are verified in one target step, the accepted tokens plus the target's own next one are emitted, the caches
   roll back to the accepted length, and the next drafts are made. Greedy requests get plain decoding's tokens, sampled
@@ -139,7 +172,8 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
 - Beside the pool: the step CUDA graphs are a fixed serving set (P4501) — every step of up to 9 rows (a sequence's
   draft round, the small steps) captured at the warm-up, before the pool takes the room left; a larger step runs
   eagerly (a graph saves 1–1.7 ms a step and holds ~33 MiB a rank a shape). The MoE scratch is sized to one expert
-  range of a prompt chunk. A node: the weights ~101.7 GiB, the driver ~1.2 and the engine's buffers ~3.
+  range of a prompt chunk. A node with the 2.90 pack: the weights 97.7 GiB, the drafter 0.9, the engine's buffers
+  ~2.4 at 4,096-row chunks, the driver ~1.2; the KV pool 9.6–10.0 GiB (a 1M-token request: 8.15 GiB with its rings).
 - Rollback after a verify: only the history shrinks — every cache row is addressed by its absolute position, and the
   rings hold the window plus a step's rows, so a rejected row is rewritten before any query reads it. Nothing is
   recomputed.
@@ -179,11 +213,11 @@ mask forbids is rejected by the target, so the rounds stay lossless.
 
 | family | what |
 |---|---|
-| `attn` | the prologue (q / k RMSNorm and RoPE on sliding layers, one rounding; the cache row: FP8 on full layers, bf16 into the ring on sliding ones) and the core (sliding 512 or full causal GQA, fp32 scores and online softmax, P·V), decode-kind partials folded in a fixed chunk order; the decode row tile by a sequence's rows (P2910), the prefill core's two warp groups taking turns on the tensor cores (P2905, P2911–P2912) |
-| `moe` | router + top-8 (sigmoid + bias, ties to the lower expert, √8-scaled weights), every routed expert's output quarter (mul1 decode, per-expert input rotation, relu², each pair's partial Σy²), the shared expert's quarter, and after the small all-reduce the combine on the quarter (each expert's output norm, the slot-order weighted sum, the normed shared expert); the prefill kernels with the decoded tile as the MMA's A operand (P2950), by expert range (P4500) |
+| `attn` | the prologue (q / k RMSNorm and RoPE on sliding layers, one rounding; the cache row: FP8 on full layers, bf16 into the ring on sliding ones) and the core (sliding 512 or full causal GQA, fp32 scores and online softmax, P·V), decode-kind partials folded in a fixed chunk order; the decode row tile by a sequence's rows (P2910), the prefill core's two warp groups taking turns on the tensor cores (P2905, P2911–P2912); the full layers' FP8 prompt core (`attn_pf_fp8.cuh`, `server.prefill_attn_fp8`) |
+| `moe` | router + top-8 (sigmoid + bias, ties to the lower expert, √8-scaled weights), every routed expert's output quarter (mul1 decode, per-expert input rotation, relu², each pair's partial Σy²), the shared expert's quarter, and after the small all-reduce the combine on the quarter (each expert's output norm, the slot-order weighted sum, the normed shared expert); the prefill kernels with the decoded tile as the MMA's A operand (P2950), by expert range (P4500); their 8-bit forms (`p2952_q8.cuh`, `server.prefill_8bit`: int8 / fp8 up and down, the down's operand gathered as 8-bit pieces) |
 | `glue` | the boundary between sublayers in one kernel a row (the post norm, the gated residual, the next norm, the drafter's taps), relu², the vocabulary-split embedding |
-| `exl3` | the common EXL3 dense library (`exl3_dense.h`: decode chains by row count, K-split partials and finish, paired launches and epilogues, the 1–64-row kernel P1313, prefill tiles incl. P1314's 128 × 128); the model's switches in `kernels/exl3/exl3.cu` |
-| `expert` | the common EXL3 format library (mul1 and mcg codebooks, tile loads, Hadamard rotations) |
+| `exl3` | the common EXL3 dense library (`exl3_dense.h`: decode chains by row count, K-split partials and finish, paired launches and epilogues, the 1–64-row kernel P1313, prefill tiles incl. P1314's 128 × 128, the 8-bit prompt kinds in `q8_pf.cuh`); the model's switches in `kernels/exl3/exl3.cu` |
+| `expert` | the common EXL3 format library (mul1 and mcg codebooks, tile loads, Hadamard rotations, the int8 / fp8 forms of the codebook values) |
 | `dsk` | the common DSpark drafter kernels (context K / V, the block attention, the Markov head's step with its draw and q rows, the confidence head) |
 | `sample` | sampling (temperature, top-k / top-p / min-p, penalties, seeds), `spec_accept` (P016 block verification), the sparse top-64 candidates (P019), the strict-thinking masks (P807) |
 | `linear` | bf16 and NVFP4 linears (the drafter's matrices; decode and prefill paths) |
@@ -243,8 +277,11 @@ its weight, the gated residuals in fp32, fp32 logits. Where the engine differs, 
 - vLLM's decode attention picks its split count from the batch (not batch-invariant); the engine's key chunks are
   fixed by the sequence's own length;
 - the official MXFP4 / MXFP8 experts run on MXFP8-rounded activations, part of those formats; EXL3 is A16, so no
-  activation is rounded below bf16;
-- prefill kernels under the prefill rule sum in their own order.
+  activation of an answer token is rounded below bf16;
+- prefill kernels under the prefill rule sum in their own order;
+- prompt chunks with the 8-bit settings on (the default) round the prompt's activations to 8 bits and the weights to
+  their codebook values' int8 form ([8-bit prompt chunks](#8-bit-prompt-chunks-a-lossy-setting)) — a setting outside
+  the reference, measured as KL, not gated; the gate below runs A16.
 
 The full layers' FP8 K / V is the recipe's own setting; measured once on the reference against bf16 K / V: mean KL 0.150
 (top-1 0.939), while the reference's own lossless variant with P kept in fp32 for P·V differs from it by 0.122 (0.946):

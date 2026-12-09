@@ -151,7 +151,8 @@ tail -f start.log
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image copies and the engine
 builds; a later start about a minute). Before it: `[start] link · ring of 4 …`, an `[engine] rank0 · weights and caches
-loaded …` line and `[serve] … KV pool … · ≤ 560,000 tokens a request …`. If a rank stops, all four go down and the line
+loaded …` line and `[serve] … KV pool … · ≤ 1,048,576 tokens a request · chunk 4096 (int8 linears, fp8 attention) …`
+(a pool too small for that shows fewer tokens: report it). If a rank stops, all four go down and the line
 names the log folder (`.work/results/serve/` on that node); read the last lines there and report them.
 
 ## 7. Verify
@@ -170,10 +171,12 @@ With an API key, add `-H "Authorization: Bearer $KEY"` (and `--key` to `server_c
 
 Tell the person:
 
-- Base URL `http://<head>:8888/v1`, model `Amazon-FMR/Ergo`, the key if set, and the weights (HawkBearPig's EXL3
-  pack, its name in the README's Weights; each node its own part at `paths.weights`).
-- Context: 560,000 tokens a request (set this as the context length in agent clients; `/v1/models` says the same, or
-  less if the pool holds less); a request without `max_tokens` may write up to 131,072.
+- Base URL `http://<head>:8888/v1`, model `Amazon-FMR/Ergo`, the key if set, and the weights (the EXL3 pack named in
+  the README's Weights; each node its own part at `paths.weights`).
+- Context: 1,048,576 tokens a request (set this as the context length in agent clients; `/v1/models` says the same,
+  or less if the pool holds less); a request without `max_tokens` may write up to 131,072.
+- Prompts are read with 8-bit operands by default (faster, lossy for the prompt's numbers only; README "8-bit prompt
+  chunks"): `prefill_8bit = "off"` and `prefill_attn_fp8 = false` under `[server]` in `serve.local.toml` turn it off.
 - Thinking is on by default (Ergo always reasons unless told not to). `reasoning_effort`: `none` = off; `minimal` /
   `low` = a 2,048-token thinking budget; `medium` = 8,192; `high`, `xhigh`, `max` or not sent = no budget. The model
   has one reasoning effort; the names set only the budget. The reasoning comes back as `reasoning_content`.
@@ -188,9 +191,12 @@ Tell the person:
 - **Update:** `git pull --ff-only && ./start.sh restart` on the head (the others get its copy). A changed
   `docker/Dockerfile` means a new image tag, built at that start and copied to the others; the old tag stays until the
   person removes it (`docker image ls ergo-plus` on all four machines).
-- **Another pack** (a new `paths.weights_repo` / `weights_revision` in a later version): cut and copy its parts into a
-  new folder (step 4), set `paths.weights` to it, `./start.sh restart`. Keep the folders the person wants; delete one
-  only when they say so.
+- **Another pack** (a new `paths.weights_repo` / `weights_revision` in a later version — 1.1 serves the 2.90 pack
+  where 1.0 served the 3.08 one): cut and copy its parts into a new folder (step 4), set `paths.weights` to it,
+  `./start.sh restart`. The old parts still start, with a smaller KV pool (`/v1/models` shows the context it allows).
+  Nodes holding the 3.08 parts can make the 2.90 ones from them and the changed layer files only
+  (`tools/split_tp4.py --variant`, its header has the steps). Keep the folders the person wants; delete one only when
+  they say so.
 - **Remove:** `./stop.sh`, then on all four machines `docker rmi` the `ergo-plus` tags and delete the repo folder (its
   `.work/` holds the build and logs). Ask before deleting any weight folder.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),

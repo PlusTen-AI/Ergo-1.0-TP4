@@ -2,6 +2,16 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.0 — 2026-12-09
+- weights: the served pack is `Plus-Ten/Ergo-EXL3-2.90bpw` @ 4485f26c (2.9017 bpw, 109 files, 410.4 GB): HawkBearPig's 3.08 pack with 23 routed-expert matrices one bit narrower, quantized again from `Amazon-FMR/Ergo-bf16` the way the 3.08 pack was (which and how: the pack's card); every other byte, the layout and the tools the same; a node's part ~97 GiB (the experts 90.46 GiB a node instead of 96.21). KL against the 3.08 pack 0.0110 over all rows (98.32 % the same top token; real function-calling sessions 0.0014); KL from BF16 about 0.030 = 0.0237 (the 3.08 pack, HawkBearPig's measurement) + 3/5 × 0.0110 (README "Weights"). `serve.model.toml` [paths], `plus.toml` ckpt `Ergo-EXL3-2.90bpw-TP4`, `tools/split_tp4.py` SOURCE
+- tools: `tools/split_tp4.py --variant` makes a variant pack's rank folders from its parent's and the changed files (hard links, headers checked); `tools/merge_tp4.py` puts the four rank folders back into the whole pack, byte for byte (every file checked against the pack's SHA256SUMS)
+- context: 1,048,576 tokens a request (`server.context`, the model's limit) with 4,096-row prompt chunks (`server.chunk`): the KV pool ~9.9 GiB a node ≈ 1.26M tokens at `memory_free_gib` 5, a 1M-token request with ~1.4 GiB to spare; server_check's needle at 998,154 tokens, the facts at 10 / 50 / 90 % found
+- prompt chunks with 8-bit operands, on by default (lossy, the prompt's numbers only; the answer's tokens stay A16): the common settings `server.prefill_8bit` ("off" | "int8" | "fp8"; Ergo "int8": the EXL3 linears and the routed experts with the codebook values' int8 form and the rotated input as int8 per 128-block of a row, int32 sums a block on the s8 tensor cores; the MoE down's operand all-gathered as 8-bit pieces, 1,088 B instead of 2,048) and `server.prefill_attn_fp8` (Ergo true: the 16 full layers' prompt attention with q and the softmax weights in e4m3 over the FP8 cache). Measured on the four nodes: KL at prompt positions against the same prompt read A16 0.0087 (2K-token rows) / 0.0120 (a 55K prompt); a 4,096-row chunk 1,575 / 1,289 tok/s at position 0 / 128K (A16 1,385 / 1,040). Off: `prefill_8bit = "off"`, `prefill_attn_fp8 = false` (README "8-bit prompt chunks")
+- server: `/v1/completions` streaming sends the usage chunk when `stream_options.include_usage` is set, as vLLM
+- the common layer: the EXL3 dense library's 8-bit prompt kinds (`kernels/exl3/q8_pf.cuh`, the int8 / fp8 forms in `kernels/expert/fmt_exl3.cuh`) and the two settings — off in the other engines
+- docs: README numbers as tables with a column per version (1.0's kept), and a short greedy code completion row (`server/bench_lite.py complete`)
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.4 — 2026-12-07
 - common: log lines: only the [tag] is colored; OK text is plain (warnings yellow and failures red as before)
 - image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

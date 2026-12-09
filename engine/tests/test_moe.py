@@ -19,7 +19,12 @@ fp32 all-reduce of the sums of squares as ((r0 + r1) + r2) + r3):
   routing), their ms and the probes (no rotation, no weight loads) vs the FLOP and weight-byte floors
   --xh DIR: only the scratch's xh per member range vs the kernels as before (DIR/kernels/moe/{moe.h, moe.cu,
   p2950_pf.cuh}, e.g. from git show 8ae82bd, built as a second module): every output bitwise (prefill 2048: P2950 off /
-  on × plain and 1 / 3 / 4 ranges; decode M 1, 36), moe_scratch_bytes and the routed prefill layer's ms, old / new"""
+  on × plain and 1 / 3 / 4 ranges; decode M 1, 36), moe_scratch_bytes and the routed prefill layer's ms, old / new
+  --q8: only prefill_8bit's up / down (moe.h; int8 and fp8): the kernels' y before the output transform (raw probe) vs
+  an fp64 reference of the 8-bit formula (exact products and block sums; the down on the kernels' own gathered operand),
+  the up's 8-bit epilogue and the down's dn_finish bitwise vs torch on that raw y, rows alone == inside 4096 and P4500's
+  ranges == plain (bitwise), rel rms of yq vs A16; ms (up, down; A16 vs the two forms, two CTA shapes) at 4096 and 2048
+  rows vs the floors (--no-time: correctness only)"""
 import argparse
 import os
 import statistics
@@ -45,6 +50,9 @@ ap.add_argument("--part", type=int, default=0, help="P4500 only: the member-rang
 ap.add_argument("--pf2", action="store_true", help="P2950 / P2951 only: the prefill up / down (plain and P4500 ranges) "
                 "patch on == off (2048 rows, random and real-mix routing, the four ranks: bitwise) and their ms on rank "
                 "0 vs the FLOP and byte floors, then stop")
+ap.add_argument("--q8", action="store_true", help="prefill_8bit only (int8 and fp8): correctness vs the 8-bit "
+                "reference, batch invariance, P4500 ranges, rel rms vs A16, then (unless --no-time) ms vs the floors")
+ap.add_argument("--q8-time", action="store_true", help="--q8's ms only (the checks passed before: not repeated)")
 ap.add_argument("--xh", default="", metavar="DIR", help="xh per member range only: every output bitwise vs the kernels "
                 "built from DIR/kernels/moe (as before the change), the scratch bytes and the routed prefill layer's ms "
                 "old / new (2112-row scratches, the engine's max_rows + kRowSlack), then stop")
@@ -614,6 +622,271 @@ def xh_check(R, T=2048, MR=2112):
     for mod in (R, m):
         mod.patch("moe_pf_swap", True)
 
+
+def q8_check():
+    """prefill_8bit (moe.h; fmt_exl3.cuh "8-bit forms"), both forms, the four ranks (rank 0's down for the checks)."""
+    Q8A, Q8B = 0.027069091796875, 0.008335472
+    st = torch.arange(65536, dtype=torch.int64, device=dev)
+    xx = (st * 0x83DCD12D) & 0xFFFFFFFF
+    bs = (xx & 0xFF) + ((xx >> 8) & 0xFF) + ((xx >> 16) & 0xFF) + ((xx >> 24) & 0xFF)
+    LUTS = [(((bs + 2) >> 2) - 128).double(), LUT.float().to(torch.float8_e4m3fn).double()]  # int8 q / e4m3 of v
+    kk = torch.arange(128, device=dev)
+    SLOT = (kk & ~15) | (((kk & 7) >> 1) << 2) | (kk & 1) | (((kk & 15) >> 3) << 1)  # q8_slot: storage place of k
+
+    def wdec(tr, fm):  # trellis [kt, nt, 16K] → the form's weight values fp64 [16 kt, 16 nt] (wprime's decode)
+        tr = tr.to(dev)
+        kt, nt, w16 = tr.shape
+        K = w16 // 16
+        u = tr.reshape(-1, w16).to(torch.int64) & 0xFFFF
+        u32 = u[:, 0::2] | (u[:, 1::2] << 16)
+        p = torch.arange(256, device=dev)
+        b0 = ((p + 1) * K - 16) % (256 * K)
+        i0, off = b0 // 32, b0 % 32
+        stt = ((u32[:, i0] << 32) | u32[:, (i0 + 1) % (8 * K)]) >> (48 - off) & 0xFFFF
+        tile = torch.empty(u.shape[0], 256, dtype=torch.float64, device=dev)
+        tile[:, PERM] = LUTS[fm][stt]
+        return tile.view(kt, nt, 16, 16).permute(0, 2, 1, 3).reshape(kt * 16, nt * 16)
+
+    def fdiv(a_, b_):  # IEEE fp32 division of tensors (a scalar operand may become a reciprocal multiply)
+        return torch.div(a_, b_)
+
+    def quant(x, fm):  # x fp32 [n, k] → (q fp64 [n, k], s fp32 [n, k/128], Σq fp32) per 128-block, the kernels' rule
+        xb = x.view(x.shape[0], -1, 128)
+        am = xb.abs().amax(-1, keepdim=True)
+        top = torch.full_like(am, 127.0 if fm == 0 else 448.0)
+        inv = torch.where(am > 0, fdiv(top, am), torch.zeros_like(am))
+        sc = fdiv(am, top)
+        if fm == 0:
+            q = torch.round(xb * inv)
+            return q.reshape(x.shape).double(), sc[..., 0], q.sum(-1)
+        q = (xb * inv).to(torch.float8_e4m3fn)
+        return q.float().reshape(x.shape).double(), sc[..., 0], None
+
+    def rot(x, suh):  # fp32 H128(x · suh) · 2^-3.5 (the kernels' operations and order)
+        return fwht(x.float() * suh.float()) * HAD
+
+    def piece_parts(pc, fm):  # [n, PC] uint8 pieces → (k-ordered values fp64 [n, 1024], s fp32 [n, 8], zs fp32 [n, 8])
+        b = pc[:, :1024].reshape(-1, 8, 128)[:, :, SLOT].reshape(-1, 1024)
+        v = b.view(torch.int8).double() if fm == 0 else b.view(torch.float8_e4m3fn).float().double()
+        sv_ = pc[:, 1024:1056].contiguous().view(torch.float32)
+        zs = pc[:, 1056:1088].contiguous().view(torch.float32) if fm == 0 else None
+        return v, sv_, zs
+
+    def q8_bytes(x, fm):  # x fp32 [n, 1024] → (pieces' 1024 bytes in q8_slot order, s, zs) as the up epilogue
+        xb = x.view(x.shape[0], 8, 128)
+        am = xb.abs().amax(-1, keepdim=True)
+        top = torch.full_like(am, 127.0 if fm == 0 else 448.0)
+        inv = torch.where(am > 0, fdiv(top, am), torch.zeros_like(am))
+        sc = fdiv(am, top)
+        if fm == 0:
+            q = torch.round(xb * inv).to(torch.int8)
+            zs = sc[..., 0] * q.float().sum(-1)
+        else:
+            q = (xb * inv).to(torch.float8_e4m3fn)
+            zs = None
+        by = torch.empty(x.shape[0], 8, 128, dtype=torch.uint8, device=dev)
+        by[:, :, SLOT] = q.view(torch.uint8)
+        return by.reshape(-1, 1024), sc[..., 0], zs
+
+    def run_plain(x, ids, fm, rk=(0,)):  # 4 ranks' up8 → gathered xg [T, 32 PC] → down8 on ranks rk → (xq, xg, yq, Σy²)
+        T = x.shape[0]
+        PC = m.q8_piece(fm)
+        xq = []
+        for r in range(W4):
+            m.plan_ids(r, ids, False)
+            m.poison(r)
+            o = torch.empty(T, 8 * PC, dtype=torch.uint8, device=dev)
+            m.up8_into(r, x, ids, fm, o, 0, 8 * PC)
+            xq.append(o)
+        xg = torch.stack(xq, 1).reshape(T, 32 * PC).contiguous()
+        yb, sb = [], []
+        sd0 = torch.zeros(T, HQ, dtype=torch.bfloat16, device=dev)
+        for r in rk:
+            m.poison(r)
+            m.down8(r, xg, fm)
+            yb.append(m.yq(r, T).clone())
+            sb.append(m.ss(r, sd0))
+        return xq, xg, yb, sb
+
+    def nd(u, v):
+        return sum(int((p.contiguous().view(torch.uint8) != q.contiguous().view(torch.uint8)).sum()) for p, q in zip(u, v))
+
+    xs = XP[:256].contiguous()
+    T0 = xs.shape[0]
+    ids0, _ = m.route(0, xs, False)
+    ids_ = {}
+    if a.q8_time:
+        ids_[0] = m.route(0, XP.contiguous(), False)[0]
+    for fm, nm_ in (() if a.q8_time else ((0, "int8"), (1, "fp8"))):
+        PC = m.q8_piece(fm)
+        # 1. raw y of the up (4 ranks) and its epilogue, the down's raw y (rank 0) and dn_finish — T 256
+        rawu = [torch.zeros(T0 * TOPK, IQ, device=dev) for _ in range(W4)]
+        xq = []
+        bad_ep = 0
+        for r in range(W4):
+            m.plan_ids(r, ids0, False)
+            m.q8_form(16, 8, rawu[r])
+            o = torch.zeros(T0, 8 * PC, dtype=torch.uint8, device=dev)
+            m.up8_into(r, xs, ids0, fm, o, 0, 8 * PC)
+            m.q8_form(16, 8, torch.empty(0, device=dev))
+            m.up8_into(r, xs, ids0, fm, o, 0, 8 * PC)
+            xq.append(o)
+            # the epilogue in torch on the raw y: every pair of the rank
+            e_ = ids0.flatten().long()
+            v = fwht(rawu[r]) * HAD
+            u = bf(v * svh_u[e_, IQ * r:IQ * (r + 1)].float())
+            u = torch.relu(u)
+            xa = fwht(bf(u * u) * suh_d[e_, IQ * r:IQ * (r + 1)].float()) * HAD
+            by, sc, zs = q8_bytes(xa, fm)
+            got = o.view(T0 * TOPK, PC)
+            bad_ep += int((got[:, :1024] != by).sum()) + int((got[:, 1024:1056].contiguous().view(torch.float32) !=
+                                                               sc).sum())
+            if fm == 0:
+                bad_ep += int((got[:, 1056:1088].contiguous().view(torch.float32) != zs).sum())
+        xg = torch.stack(xq, 1).reshape(T0, 32 * PC).contiguous()
+        rawd = torch.zeros(T0 * TOPK, HQ, device=dev)
+        m.plan_ids(0, ids0, False)
+        m.q8_form(16, 8, rawd)
+        m.down8(0, xg, fm)
+        m.q8_form(16, 8, torch.empty(0, device=dev))
+        m.down8(0, xg, fm)
+        yq0 = m.yq(0, T0)
+        e_ = ids0.flatten().long()
+        ydn = bf(fwht(rawd) * HAD * svh_d[e_, :HQ].float()).bfloat16()
+        bad_dn = int((ydn.view(torch.int16) != yq0.view(torch.int16)).sum())
+        ok(bad_ep == 0 and bad_dn == 0, f"{nm_}: up epilogue (4 ranks, {T0 * TOPK} pairs: bytes, s"
+           f"{', zs' if fm == 0 else ''}) and down dn_finish (rank 0) == torch on the kernels' raw y: {bad_ep}, {bad_dn} "
+           f"values differ")
+        # the GEMMs vs the fp64 reference: pairs of tokens 0 … 5 (48 pairs), rank 0's up and down
+        pairs = list(range(48))
+        eu, ru, rd = [], [], []
+        for p in pairs:
+            t_, k_ = divmod(p, TOPK)
+            e = int(ids0[t_, k_])
+            xr = rot(xs[t_:t_ + 1], suh_u[e])
+            q, sc, sq = quant(xr, fm)
+            W = wdec(UP[e][:, :64].contiguous(), fm)
+            acc = (q.view(64, 128).unsqueeze(-1) * W.view(64, 128, IQ)).sum(1)  # [64 blocks, 1024] exact
+            F = (sc.double().view(64, 1) * acc).sum(0)
+            ref = Q8A * F + Q8B * (sc.double() * sq.double()).sum() if fm == 0 else F
+            ru.append(((rawu[0][p].double() - ref).abs().max() / ref.pow(2).mean().sqrt()).item())
+            eu.append(((rawu[0][p].double() - ref).norm() / ref.norm()).item())
+            vals, sv_, zs = piece_parts(xg[t_].view(32, PC)[torch.arange(4, device=dev) * 8 + k_], fm)
+            Wd = wdec(DN[e][:, :128].contiguous(), fm)
+            acc = (vals.reshape(32, 128).unsqueeze(-1) * Wd.view(32, 128, HQ)).sum(1)
+            F = (sv_.double().reshape(32, 1) * acc).sum(0)
+            ref = Q8A * F + Q8B * zs.double().sum() if fm == 0 else F
+            rd.append(((rawd[p].double() - ref).abs().max() / ref.pow(2).mean().sqrt()).item())
+            eu.append(((rawd[p].double() - ref).norm() / ref.norm()).item())
+        ok(max(ru) < 1e-4 and max(rd) < 1e-4, f"{nm_}: y before the output transform vs the fp64 8-bit reference "
+           f"({len(pairs)} pairs, rank 0): up max |Δ|/rms {max(ru):.1e}, down {max(rd):.1e} · ‖Δ‖/‖ref‖ max "
+           f"{max(eu):.1e}")
+        # 2. batch invariance: rows 0, 2047, 4095 alone == inside 4096 (the 4 ranks' pieces of the row, yq rank 0)
+        x4 = XP.contiguous()
+        i4, _ = m.route(0, x4, False)
+        ids_[fm] = i4
+        xq4, xg4, yb4, _ = run_plain(x4, i4, fm)
+        bad = 0
+        for i in (0, 2047, 4095):
+            _, xg1, yb1, _ = run_plain(x4[i:i + 1].contiguous(), i4[i:i + 1].contiguous(), fm)
+            bad += nd([xg1[0]], [xg4[i]]) + nd([yb1[0]], [yb4[0][TOPK * i:TOPK * (i + 1)]])
+        ok(bad == 0, f"{nm_}: rows 0, 2047, 4095 alone == inside 4096 (gathered 8-bit row, yq rank 0): {bad} bytes differ")
+        del xq4, xg4, yb4
+        # 3. P4500's ranges == plain (2048 rows, 4 ranges): pieces by member, yq and Σ y² (rank 0)
+        T2, G = 2048, 4
+        x2 = XP[:T2].contiguous()
+        i2 = i4[:T2].contiguous()
+        xq2, xg2, yb2, sb2 = run_plain(x2, i2, fm)
+        P_ = T2 * TOPK
+        bd = [P_ * g // G for g in range(G + 1)]
+        xgm = torch.zeros(P_, 4 * PC, dtype=torch.uint8, device=dev)
+        for r in range(W4):
+            m.plan_ids(r, i2, False)
+            m.poison(r)
+            m.up_rot(r, x2, i2)
+            for g in range(G):
+                m.up_part8(r, T2, bd[g], bd[g + 1], fm, xgm, r * PC, 4 * PC)
+        mem = m.plan_state(0)[2].long()
+        bx = sum(int((xgm[:, PC * r:PC * (r + 1)] != xq2[r].view(P_, PC)[mem]).sum()) for r in range(W4))
+        m.poison(0)
+        for g in range(G):
+            m.down_part8(0, T2, bd[g], bd[g + 1], fm, xgm)
+        sd0 = torch.zeros(T2, HQ, dtype=torch.bfloat16, device=dev)
+        by_, bs_ = nd([m.yq(0, T2)], yb2), nd([m.ss(0, sd0)], sb2)
+        ok(bx == 0 and by_ == 0 and bs_ == 0, f"{nm_}: P4500 {G} ranges == plain, prefill {T2} (pieces by member, 4 ranks: "
+           f"{bx}; yq {by_}, Σ y² {bs_} bytes differ, rank 0)")
+        # 4. vs A16 (for information): yq of 2048 rows, rank 0
+        xq16 = []
+        for r in range(W4):
+            m.plan_ids(r, i2, False)
+            xq16.append(m.up(r, x2, i2, False))
+        xg16 = torch.stack([q.view(T2, TOPK, IQ) for q in xq16], 1).reshape(T2, 4 * TOPK * IQ).contiguous()
+        m.down(0, xg16, False)
+        y16 = m.yq(0, T2).double()
+        rr = float((yb2[0].double() - y16).norm() / y16.norm())
+        dq = []
+        for r in range(W4):  # the down operand: dequantized 8-bit (value · s) vs A16's fp16 xq
+            v_, s_, _ = piece_parts(xq2[r].view(P_, PC), fm)
+            dq.append(float((v_.view(P_, 8, 128) * s_.double().view(P_, 8, 1) - xq16[r].view(P_, 8, 128).double()).norm()
+                            / xq16[r].double().norm()))
+        print(f"[moe] q8 {nm_}: vs A16, prefill {T2} rank 0: yq rel rms {rr:.2e} · the down operand (8-bit · s vs fp16) "
+              f"rel rms {max(dq):.2e} (max of 4 ranks)", flush=True)
+        del xq2, xg2, yb2, xgm, xq16, xg16
+        torch.cuda.empty_cache()
+    if a.no_time or fails:
+        return
+    # 5. ms on rank 0 (graph replay, L2 flushed): up / down, A16 (P2950, default) vs the two forms × CTA shapes
+    flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)
+    fsink = torch.empty((), dtype=torch.int32, device=dev)
+
+    def tm(fn, n=5):
+        torch.cuda.synchronize()
+        s_ = torch.cuda.Stream()
+        s_.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_):
+            fn()
+        torch.cuda.current_stream().wait_stream(s_)
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            fn()
+        ts = []
+        for _ in range(n):
+            torch.amax(flush, dim=0, out=fsink)
+            e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            e0.record()
+            gr.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        return statistics.median(ts)
+    for T in (4096, 2048):
+        x = XP[:T].contiguous()
+        ids = ids_[0][:T].contiguous()
+        m.plan_ids(0, ids, False)
+        D = m.info(0)[1]
+        f8 = 2 * T * TOPK * H * IQ / 206e12 * 1e3  # up and down alike (8192 × 1024 = 4096 × 2048)
+        xq = torch.empty(T, 8192, dtype=torch.float16, device=dev)
+        xg = torch.zeros(T, 32768, dtype=torch.float16, device=dev)
+        u16, d16 = tm(lambda: m.up_into(0, x, ids, False, xq, 8192)), tm(lambda: m.down(0, xg, False))
+        line = f"[moe] q8 ms prefill {T} rank 0 ({D} experts): A16 up {u16:.2f} down {d16:.2f}"
+        for fm, nm_ in ((0, "int8"), (1, "fp8")):
+            PC = m.q8_piece(fm)
+            o = torch.zeros(T, 8 * PC, dtype=torch.uint8, device=dev)
+            xg8 = torch.zeros(T, 32 * PC, dtype=torch.uint8, device=dev)
+            m.up8_into(0, x, ids, fm, xg8, 0, 32 * PC)  # (rank 0's piece; the others' bytes do not change the work)
+            for nu, nd_ in ((16, 8), (8, 16)):
+                m.q8_form(nu, nd_, torch.empty(0, device=dev))
+                u = tm(lambda: m.up8_into(0, x, ids, fm, o, 0, 8 * PC))
+                d = tm(lambda: m.down8(0, xg8, fm))
+                line += f" · {nm_} {nu}/{nd_} up {u:.2f} down {d:.2f}"
+        m.q8_form(16, 8, torch.empty(0, device=dev))
+        print(line + f" · floors a kernel: 8-bit {f8:.2f} ms (206 T), A16 {2 * f8:.2f} ms (103 T)", flush=True)
+
+
+if a.q8 or a.q8_time:
+    q8_check()
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
 
 if a.xh:
     xh_check(mref)

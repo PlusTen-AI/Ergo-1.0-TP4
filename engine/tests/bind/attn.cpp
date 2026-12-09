@@ -90,6 +90,7 @@ void flush() {
 }
 void patch(std::string name, bool on) { E::patch::set(name, on); }
 void dec_nw(int nw) { E::g_attn_dec_nw = nw; }
+void fp8(bool on) { E::g_attn_pf_fp8 = on; }  // server.prefill_attn_fp8 (attn.h)
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -102,5 +103,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("flush", &flush);
   m.def("patch", &patch);
   m.def("dec_nw", &dec_nw);
+  m.def("fp8", &fp8);
   m.attr("RING") = E::kAttnRing;
 }

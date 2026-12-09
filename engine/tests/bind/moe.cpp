@@ -106,6 +106,38 @@ void down_part(int r, int T, int m0, int m1, torch::Tensor xgm) {
   TORCH_CHECK(xgm.dtype() == torch::kFloat16 && xgm.size(1) == ns::kMoeI, "xgm [8 T, 4096] fp16");
   ns::moe_down_part(g_w[rk(r)], g_s[r], P<half>(xgm), T, m0, m1, cur());
 }
+// prefill_8bit (fm 0 int8, 1 fp8): byte tensors (uint8) in moe.h's layouts — plain xq [T, 8 PC] (a rank's pieces of each
+// token row; the test gathers [T, 4, 8 PC]), xg [T, 32 PC]; members xm / xgm [8 T, 4 PC] (rank r's piece at off r·PC)
+void up8_into(int r, torch::Tensor y, torch::Tensor ids, int fm, torch::Tensor xq, int64_t off, int64_t ldq) {
+  chk(y), chk(ids), chk(xq);
+  ns::moe_up8(g_w[rk(r)], g_s[r], P<ns::bf16>(y), P<int>(ids), int(y.size(0)), fm, M<uint8_t>(xq) + off, ldq, cur());
+}
+void down8(int r, torch::Tensor xg, int fm) {
+  chk(xg);
+  TORCH_CHECK(xg.dtype() == torch::kUInt8 && xg.size(1) == ns::moe_q8_row(fm), "xg [T, 32 PC] uint8");
+  ns::moe_down8(g_w[rk(r)], g_s[r], P<uint8_t>(xg), int(xg.size(0)), fm, cur());
+}
+void up_part8(int r, int T, int m0, int m1, int fm, torch::Tensor xm, int64_t off, int64_t ld) {
+  chk(xm);
+  ns::moe_up_part8(g_w[rk(r)], g_s[r], T, m0, m1, fm, M<uint8_t>(xm) + off, ld, cur());
+}
+void down_part8(int r, int T, int m0, int m1, int fm, torch::Tensor xgm) {
+  chk(xgm);
+  TORCH_CHECK(xgm.dtype() == torch::kUInt8 && xgm.size(1) == 4 * ns::moe_q8_piece(fm), "xgm [8 T, 4 PC] uint8");
+  ns::moe_down_part8(g_w[rk(r)], g_s[r], P<uint8_t>(xgm), T, m0, m1, fm, cur());
+}
+// the raw probe: raw fp32 (CUDA, contiguous) or an empty tensor (off)
+torch::Tensor g_raw;
+void q8_form(int nw_up, int nw_dn, torch::Tensor raw) {
+  g_raw = raw;
+  float* p = nullptr;
+  if (raw.defined() && raw.numel() > 0) {
+    chk(raw);
+    TORCH_CHECK(raw.dtype() == torch::kFloat32, "raw fp32");
+    p = M<float>(raw);
+  }
+  ns::moe_test_q8_form(nw_up, nw_dn, p);
+}
 void ss_into(int r, torch::Tensor sd, torch::Tensor ss) {
   ns::moe_ss(g_s[rk(r)], P<ns::bf16>(sd), sd.size(1), int(sd.size(0)), M<float>(ss), cur());
 }
@@ -181,6 +213,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("up_rot", &up_rot);
   m.def("up_part", &up_part);
   m.def("down_part", &down_part);
+  m.def("up8_into", &up8_into);
+  m.def("down8", &down8);
+  m.def("up_part8", &up_part8);
+  m.def("down_part8", &down_part8);
+  m.def("q8_form", &q8_form);
+  m.def("q8_piece", [](int fm) { return ns::moe_q8_piece(fm); });
   m.def("ss", &ss);
   m.def("ss_into", &ss_into);
   m.def("combine", &combine);

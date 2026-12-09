@@ -10,6 +10,8 @@
 
 namespace PLUS_NS {
 
+int g_prefill8 = 0;
+
 void* Alloc::get(size_t bytes) {
   void* x = nullptr;
   CUDA_CHECK(cudaMalloc(&x, std::max<size_t>(bytes, 16)));
@@ -136,7 +138,7 @@ void l_route(const Layer& l, MoeScratch* sc, const bf16* y, int M, int* ids, flo
 }
 
 void l_sup(const Layer& l, const bf16* y, int M, bf16* saq, long lsa, bool pf, void* ws, cudaStream_t s) {
-  moe_shared_up(l.sh, y, M, !pf, saq, lsa, ws, s);
+  moe_shared_up(l.sh, y, M, Exl3Kind(exl3_kind(pf)), saq, lsa, ws, s);
 }
 
 void l_up(const Layer& l, MoeScratch* sc, const bf16* y, const int* ids, int M, half* xq, long ldq, bool pf,
@@ -145,7 +147,7 @@ void l_up(const Layer& l, MoeScratch* sc, const bf16* y, const int* ids, int M, 
 }
 
 void l_sdown(const Layer& l, const bf16* sa, int M, bf16* sd, bool pf, void* ws, cudaStream_t s) {
-  moe_shared_down(l.sh, sa, kSharedInter, M, !pf, sd, kHiddenR, ws, s);
+  moe_shared_down(l.sh, sa, kSharedInter, M, Exl3Kind(exl3_kind(pf)), sd, kHiddenR, ws, s);
 }
 
 void l_down(const Layer& l, MoeScratch* sc, const half* xg, const bf16* sd, int M, float* ss, bool pf, cudaStream_t s) {
@@ -164,6 +166,22 @@ void l_down_part(const Layer& l, MoeScratch* sc, const half* xgm, int M, int m0,
   moe_down_part(l.moe, sc, xgm, M, m0, m1, s);
 }
 void l_ss(MoeScratch* sc, const bf16* sd, int M, float* ss, cudaStream_t s) { moe_ss(sc, sd, kHiddenR, M, ss, s); }
+
+void l_up8(const Layer& l, MoeScratch* sc, const bf16* y, const int* ids, int M, int fm, uint8_t* xq, long ldq,
+           cudaStream_t s) {
+  moe_up8(l.moe, sc, y, ids, M, fm, xq, ldq, s);
+}
+void l_down8(const Layer& l, MoeScratch* sc, const uint8_t* xg, const bf16* sd, int M, int fm, float* ss, cudaStream_t s) {
+  moe_down8(l.moe, sc, xg, M, fm, s);
+  chk_stage(s, "moe.down", __LINE__);
+  moe_ss(sc, sd, kHiddenR, M, ss, s);
+}
+void l_up_part8(const Layer& l, MoeScratch* sc, int M, int m0, int m1, int fm, uint8_t* xm, long ldm, cudaStream_t s) {
+  moe_up_part8(l.moe, sc, M, m0, m1, fm, xm, ldm, s);
+}
+void l_down_part8(const Layer& l, MoeScratch* sc, const uint8_t* xgm, int M, int m0, int m1, int fm, cudaStream_t s) {
+  moe_down_part8(l.moe, sc, xgm, M, m0, m1, fm, s);
+}
 
 void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, const int* ids, const float* wts, int M,
             bf16* m, long ldm, cudaStream_t s) {
