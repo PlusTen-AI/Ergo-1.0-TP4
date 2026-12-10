@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.5 — 2026-12-10
+- settings: the `server.chunk` comment in `serve.model.toml` says what `8192` trades (prompts are read faster, more memory: a smaller KV pool); the default stays `4096`
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.4 — 2026-12-10
 - prompt chunks: a lane's MoE output goes as a row exchange (each rank receives only the rows it continues with, instead of an all-gather) right after that lane's combine (P710, P4502); with 8-bit prompt chunks the next layer's wqkv operand rows and the shared expert's down operand rows are written by the kernel that produces them and gathered as 8-bit rows, so those GEMMs run no operand pass (P4510, P4511)
 - a 4,096-row chunk on four nodes (int8 prompt chunks + FP8 prompt attention): 2,477 → 2,216 ms at position 0 (1,654 → 1,849 tok/s); 3,073 → 2,799 ms at 131,072 (measured with a fifth patch also on, since retired, worth 3 ms at position 0); the same bits — with the four off, a chunk's 64 logit rows and the decode step after it equal 1.1.3's; on against off, the same at 4,096, 2,048 and 8,192 rows and after a 131,072-token prompt (its 32 chunks' last rows too)
