@@ -46,8 +46,9 @@ through its K/V cache.
   F = fmaf(s, float(acc), F) in block order, the int8 offset term added once, then the format's output transform as in
   A16. The MoE down's operand is
   made 8-bit in the up's epilogue and all-gathered as such: a rank's piece of a pair 1,024 bytes + 8 scales (+ 8 offset
-  sums for int8) = 1,088 B (fp8 1,056 B) instead of 2,048 B fp16. The shared expert's and every other linear's
-  activations are quantized by a pass before the GEMM.
+  sums for int8) = 1,088 B (fp8 1,056 B) instead of 2,048 B fp16. In a chunk's lanes the next layer's wqkv operand
+  rows are written by the kernel that produces x (P4510) and the shared down's by the shared up's relu² pass (P4511),
+  each gathered as 8-bit rows; every other linear's activations are quantized by a pass before the GEMM.
 - **`server.prefill_attn_fp8 = true`**: the 16 full layers' prompt attention (`kernels/attn/attn_pf_fp8.cuh`) reads
   the FP8 cache's K and V as they are and takes q as e4m3 per (row, head) scaled to 448 / amax; the scores in fp32,
   the online softmax as the bf16 core, the weights p scaled so the row's largest is e4m3's 448 and rounded to e4m3,
@@ -254,7 +255,8 @@ The code: `engine/src/core/comm.*`, `engine/src/kernels/comm/ring.*`.
   byte toward the next node on one rail, toward the previous on the other) — the same sums.
 - Prefill collectives run on a high-priority comm stream under the other lanes' compute (P075, P260); in lanes the
   row-wise boundaries run sequence-parallel on each rank's quarter of the rows (P261), their all-reduces becoming
-  reduce-scatters (P673); the MoE output's all-gather goes lane by lane under the next lane's work.
+  reduce-scatters (P673); the MoE output goes lane by lane right after each lane's combine (P4502) as a row exchange —
+  each rank receives the other ranks' column quarters of its own rows only, the ones its boundary reads (P710).
 
 ## Numerics against the reference
 

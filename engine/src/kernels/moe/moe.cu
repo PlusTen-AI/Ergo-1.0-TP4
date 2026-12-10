@@ -1271,12 +1271,12 @@ void moe_ss(MoeScratch* sc, const bf16* sd, long lsd, int T, float* ss, cudaStre
 }
 
 void moe_combine(const MoeW& W, const float* snorm, MoeScratch* sc, const float* ss, const bf16* sd, long lsd,
-                 const int* ids, const float* wts, int T, bf16* out, long ldo, cudaStream_t s) {
+                 const int* ids, const float* wts, int T, bf16* out, long ldo, cudaStream_t s, int t0) {
   if (T <= 0) return;
-  if (T > sc->max_rows) qlog::fail("moe", "combine: %d rows > scratch %d", T, sc->max_rows);
+  if (t0 < 0 || t0 + T > sc->max_rows) qlog::fail("moe", "combine: rows %d + %d > scratch %d", t0, T, sc->max_rows);
   if (lsd < HQ || lsd % 4 || ldo < HQ || ldo % 4) qlog::fail("moe", "combine: lsd %ld, ldo %ld", lsd, ldo);
-  launch(k_comb, dim3(T, HQ / 1024), dim3(256), 0, s, (const bf16*)moe_yq(sc), ss, sd, lsd, ids, wts, W.enorm, snorm,
-         out, ldo);
+  launch(k_comb, dim3(T, HQ / 1024), dim3(256), 0, s, (const bf16*)moe_yq(sc) + size_t(t0) * TOPK * HQ, ss, sd, lsd,
+         ids, wts, W.enorm, snorm, out, ldo);
 }
 
 }  // namespace PLUS_NS

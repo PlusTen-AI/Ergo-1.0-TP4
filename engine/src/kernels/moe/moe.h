@@ -217,8 +217,10 @@ void moe_down_part8(const MoeW& W, MoeScratch* sc, const uint8_t* xgm, int T, in
 void moe_ss(MoeScratch* sc, const bf16* sd, long lsd, int T, float* ss, cudaStream_t s);
 // 7. Combine on this rank's quarter: ss (all-reduced), the scratch's yq, sd, ids, wts → out bf16 [T, ldo] columns
 // 0 … 2047 (may be this rank's piece of the AG target: out + 2048 r, ldo 8192). snorm = MoeSharedW::snorm.
+// t0 (P4502, a prefill lane): rows [t0, t0 + T) of the chain — ss, sd, ids, wts and out given at row t0, the scratch's
+// yq read from pair 8 t0 on. Row-wise (a CTA = a row's 1024 columns): any split of the rows gives the bits of one call.
 void moe_combine(const MoeW& W, const float* snorm, MoeScratch* sc, const float* ss, const bf16* sd, long lsd,
-                 const int* ids, const float* wts, int T, bf16* out, long ldo, cudaStream_t s);
+                 const int* ids, const float* wts, int T, bf16* out, long ldo, cudaStream_t s, int t0 = 0);
 
 // Shared quarter (shared.cu, the dense library). ws: moe_shared_ws_bytes(SW, max_rows) bytes (one per concurrent
 // stream, reserved at load). up: saq = bf16(relu(bf16(y @ up))²) → sa bf16 [T, lsa] columns 0 … 2047 (may be this
@@ -231,6 +233,17 @@ void moe_shared_up(const MoeSharedW& SW, const bf16* y, int T, Exl3Kind kind, bf
                    cudaStream_t s);
 void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, Exl3Kind kind, bf16* sd, long lsd, void* ws,
                      cudaStream_t s);
+// P4511 — sa as the shared down's 8-bit operand (prompt chunks under prefill_8bit: kind kExl3Prefill8 / kExl3PrefillF8;
+// kernels/exl3 exl3_dense.h "rows layout": row t = [8192 operand bytes][64 {s, zs}] at oq + t · ldq, ldq ≥ kMoeSaQ8Row,
+// 16-byte aligned). up: su = bf16(y @ up) → su [T, lsu] (scratch: columns 0 … 2047), and in place of the relu² pass
+// rank r's part of the rows — bytes [2048 r, +2048), blocks [16 r, +16) — from bf16(relu(su)²) with the down's suh
+// (whole on every rank): 2,176 B a row for the model's gather instead of 4,096. down: the gathered rows as they are,
+// no operand pass. The rows are bitwise exl3_rotate8(down, the gathered sa), so sd is moe_shared_down's.
+constexpr int kMoeSaQ8Row = kMoeSI + kMoeSI / 16;  // 8,704 B
+void moe_shared_up_q8(const MoeSharedW& SW, const bf16* y, int T, Exl3Kind kind, int rank, bf16* su, long lsu, uint8_t* oq,
+                      long ldq, void* ws, cudaStream_t s);
+void moe_shared_down_q8(const MoeSharedW& SW, const uint8_t* oq, long ldq, int T, Exl3Kind kind, bf16* sd, long lsd,
+                        cudaStream_t s);
 
 // ---- tests ---------------------------------------------------------------------------------------------------------
 // Device views of the last route / plan: logit halves fp32 [T][2][256] (ℓ = L0 + L1), info int32 [3] (items, distinct

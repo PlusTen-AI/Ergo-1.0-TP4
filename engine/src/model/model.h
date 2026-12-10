@@ -180,6 +180,9 @@ class Engine {
   static constexpr int kPfGroupsMax = 8;
   int pfg_ = 0;
   int pfg_tk_[kPfGroupsMax] = {};
+  // P4510 pf_opx / P4511 pf_opsa (this step): x / sa hold their consumer's 8-bit operand rows (layer.h kOpRow)
+  bool opx_ = false, opsa_ = false;
+  int bx_ = -1;                        // the program's buffer id of x (its row bytes follow opx_)
   std::vector<long> hist_;
   std::vector<int> vslots_, vp0_, vn_, vr0_;  // the last decode-kind step's sequences (commit): slots, first positions,
                                               // rows, first step rows

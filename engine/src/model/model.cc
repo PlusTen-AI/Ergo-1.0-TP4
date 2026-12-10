@@ -34,6 +34,11 @@
 // combine's all-gather lane by lane (coll_lanes) under the next lane's work; P4500 the routed up / down in ranges of
 // the plan's members (pairs grouped by expert: each expert's weights still read about once), range g's all-gather of
 // xq on the comm stream under range g + 1's up, range g's down once it landed.
+// 8-bit operands written by the producer (lanes plans of a prompt chunk under prefill_8bit; layer.h kOpRow, the same
+// bits): P4510 pf_opx — embed.out / ffn.out write the next wqkv's operand rows instead of bf16 x (the row's owner under
+// P261: 8,704 B a row gathered instead of 16,384; attn.qkv runs no operand pass; the last layer keeps bf16 x for the
+// head); P4511 pf_opsa — moe.sup's relu² pass writes this rank's part of the shared down's operand rows instead of its
+// sa quarter (2,176 B a row gathered instead of 4,096; moe.sdown runs no operand pass).
 #include "model/model.h"
 
 #include <fcntl.h>
@@ -494,6 +499,7 @@ void Engine::build_program() {
   const long H2 = kHidden * 2, H4 = kHidden * 4;
   const int rk = c_.rank;
   const int bH = p.buf("h", h_, H4), bX = p.buf("x", x_, H2);
+  bx_ = bX;  // (P4510: its rows are kOpRow bytes in a step that writes operand rows — step() set_row)
   const int bCS = p.buf("cs", cs_, kAttnFreqs * 8), bQKV = p.buf("qkv", qkv_, kQkvR * 2), bO = p.buf("o", o_, kQR * 2);
   const int bPART = p.buf("part", part_, H2), bY = p.buf("y", y_, H2), bIDS = p.buf("ids", rid_, kTopK * 4);
   const int bWTS = p.buf("wts", rw_, kTopK * 4);
@@ -514,6 +520,14 @@ void Engine::build_program() {
   auto ws = [this](int sid) { return cache_->ws(ws_x3_, sid); };
   auto at = [](auto* b, int r, long w) { return b + size_t(r) * w; };
   auto lay = [this](const PCtx& c) -> const Layer& { return L_[c.layer]; };
+  // P4510 / P4511: operand rows (kOpRow bytes each) in x_'s / sa_'s memory; sa_'s also holds the shared up quarter
+  // before relu² (su [R][2048] bf16) behind its R operand rows: R · (8,704 + 4,096) of its R · 16,384 bytes
+  auto xop = [this](int r) { return reinterpret_cast<uint8_t*>(x_) + size_t(r) * kOpRow; };
+  auto sop = [this](int r) { return reinterpret_cast<uint8_t*>(sa_) + size_t(r) * kOpRow; };
+  auto ssu = [this](int r) {
+    return reinterpret_cast<bf16*>(reinterpret_cast<uint8_t*>(sa_) + (size_t(c_.max_rows) + kRowSlack) * kOpRow) +
+           size_t(r) * kSharedR;
+  };
 
   // pre: the RoPE table, the embedding (vocabulary quarters + all-reduce, in h: embed.out's h is its input as is), layer
   // 0's attention input
@@ -533,6 +547,11 @@ void Engine::build_program() {
   POp eo = op("embed.out", {bH}, {bH, bX}, Rows::kRep);
   eo.sp = true;
   eo.run = [=](const PCtx& c) {  // (h in place: a row's values loaded, then stored back unchanged by the same thread)
+    if (opx_) {  // P4510: layer 0's wqkv operand rows
+      embed_out_q8(at(h_, c.r0, kHidden), kHidden, at(h_, c.r0, kHidden), L_[0].attn_norm, L_[0].qkv.suh, moe_q8(pf_),
+                   xop(c.r0), kOpRow, c.n, c.s);
+      return;
+    }
     embed_out(at(h_, c.r0, kHidden), kHidden, at(h_, c.r0, kHidden), L_[0].attn_norm, at(x_, c.r0, kHidden), c.n,
               !pf_, c.s);
   };
@@ -541,6 +560,7 @@ void Engine::build_program() {
   // attention: wqkv (this rank's heads), the attention itself (attn.h), wo → all-reduce #1, the gate
   POp qkv = op("attn.qkv", {bX}, {bQKV}, Rows::kHeads);
   qkv.run = [=](const PCtx& c) {
+    if (opx_) return l_qkv8(lay(c), xop(c.r0), c.n, moe_q8(pf_), at(qkv_, c.r0, kQkvR), c.s);  // P4510
     l_qkv(lay(c), at(x_, c.r0, kHidden), c.n, at(qkv_, c.r0, kQkvR), pf_, ws(c.sid), c.s);
   };
   qkv.weights = [this](int L, std::vector<L2Range>& v) { exl3_range(L_[L].qkv, v); };
@@ -581,6 +601,8 @@ void Engine::build_program() {
   route.side = true, route.stream = 1, route.gate = patch::route_side;
   POp sup = op("moe.sup", {bY}, {bSA}, Rows::kHeads);
   sup.run = [=](const PCtx& c) {  // this rank's quarter straight into its piece of sa
+    if (opsa_)  // P4511: its part of the shared down's operand rows instead
+      return l_sup8(lay(c), at(y_, c.r0, kHidden), c.n, rk, moe_q8(pf_), ssu(c.r0), sop(c.r0), ws(c.sid), c.s);
     l_sup(lay(c), at(y_, c.r0, kHidden), c.n, at(sa_, c.r0, kSharedInter) + size_t(rk) * kSharedR, kSharedInter, pf_,
           ws(c.sid), c.s);
   };
@@ -591,6 +613,13 @@ void Engine::build_program() {
   sup.coll.writes = {bSA};
   sup.coll.on = [] { return false; };
   sup.coll.pieces = [=](const PCtx& c, AgPiece* pc) {
+    if (opsa_) {  // P4511: a rank's 2048 operand bytes and its 16 blocks' {s, zs} (128 B) of each row
+      uint8_t* o = sop(c.r0);
+      const long nb = kSharedR / 16;
+      pc[0] = AgPiece{o + size_t(rk) * kSharedR, o, kOpRow, kOpRow, 0, kSharedR, kSharedR};
+      pc[1] = AgPiece{o + kSharedInter + size_t(rk) * nb, o + kSharedInter, kOpRow, kOpRow, 0, nb, int(nb)};
+      return 2;
+    }
     const long ls = long(kSharedInter) * 2;
     bf16* sa = at(sa_, c.r0, kSharedInter);
     pc[0] = AgPiece{sa + size_t(rk) * kSharedR, sa, ls, ls, 0, ls / kWorld, int(ls / kWorld)};
@@ -667,6 +696,7 @@ void Engine::build_program() {
   };
   POp sdown = op("moe.sdown", {bSA}, {bSD}, Rows::kHeads);
   sdown.run = [=](const PCtx& c) {
+    if (opsa_) return l_sdown8(lay(c), sop(c.r0), c.n, moe_q8(pf_), at(sd_, c.r0, kHiddenR), c.s);  // P4511
     l_sdown(lay(c), at(sa_, c.r0, kSharedInter), c.n, at(sd_, c.r0, kHiddenR), pf_, ws(c.sid), c.s);
   };
   sdown.weights = [this](int L, std::vector<L2Range>& v) { exl3_range(L_[L].down, v); };
@@ -707,15 +737,22 @@ void Engine::build_program() {
   ss.coll.f32 = true;
   POp comb = op("moe.comb", {bSS, bSD, bIDS, bWTS}, {bM}, Rows::kWhole);
   comb.whole_rows = c_.max_rows + kRowSlack;
+  // P4502 (prefill lanes): the combine is row-wise (a CTA = a row's 1024 columns) — lane by lane, each lane's gather of
+  // m issued right after its rows and travelling under the later lanes' combines (c.r0: the lane's rows of the chain)
+  comb.by_lane = patch::moe_comb_lanes;
   comb.run = [=](const PCtx& c) {  // this rank's quarter of m straight into its piece
-    l_comb(lay(c), moe_sc_, at(ss_, c.r0, kMoeSsRow), at(sd_, c.r0, kHiddenR), at(rid_, c.r0, kTopK),
-           at(rw_, c.r0, kTopK), c.n, at(ft_, c.r0, kHidden) + size_t(rk) * kHiddenR, kHidden, c.s);
+    l_comb_at(lay(c), moe_sc_, c.r0, at(ss_, c.r0, kMoeSsRow), at(sd_, c.r0, kHiddenR), at(rid_, c.r0, kTopK),
+              at(rw_, c.r0, kTopK), c.n, at(ft_, c.r0, kHidden) + size_t(rk) * kHiddenR, kHidden, c.s);
   };
   // all-gather of m (moe-api.md AG #2) — prefill lanes: lane by lane (coll_lanes, P673's form) under the next lane's work
   comb.coll.kind = PColl::kGather, comb.coll.window = 1;
   comb.coll.writes = {bM};  // (no reads entry: it sends the piece comb.run just wrote — a read of m would keep layer
                             // 0's all-reduce of m from P261's reduce-scatter)
   comb.coll_lanes = true;
+  // P710 (SP lanes): m's only reader is ffn.out, sequence parallel — a rank needs the other ranks' column quarters for
+  // its own rows of the lane only: the lane's gather as a row exchange (core/program PColl::xchg: the frame checks that
+  // only SP ops read m; a third of the gather's bytes on the ring)
+  comb.coll.xchg = patch::sp_xchg;
   comb.coll.pieces = [=](const PCtx& c, AgPiece* pc) {
     bf16* m = at(ft_, c.r0, kHidden);
     pc[0] = AgPiece{m + size_t(rk) * kHiddenR, m, H2, H2, 0, H2 / kWorld, int(H2 / kWorld)};
@@ -745,6 +782,14 @@ void Engine::build_program() {
     o.sp = true;
     bf16* tp = tap >= 0 ? dtap_ + size_t(tap) * kHidden : nullptr;
     o.run = [=](const PCtx& c) {
+      if (opx_ && !last) {  // P4510: the next layer's wqkv operand rows
+        l_ffn_out8(lay(c), at(ft_, c.r0, kHidden), at(h_, c.r0, kHidden), L_[c.layer + 1].qkv.suh, moe_q8(pf_),
+                   xop(c.r0), tp ? at(tp, c.r0, long(kDrTaps) * kHidden) : nullptr, long(kDrTaps) * kHidden, c.n, c.s);
+        return;
+      }
+      // (P4510, the last layer: bf16 rows for the head — x's rows are bf16 again from here: this call's gather and the
+      // later lanes' read the row bytes when they are issued, and every operand row's gather was issued a layer ago)
+      if (opx_) prog_.set_row(bx_, kHidden * 2);
       l_ffn_out(lay(c), at(ft_, c.r0, kHidden), at(h_, c.r0, kHidden), at(x_, c.r0, kHidden),
                 tp ? at(tp, c.r0, long(kDrTaps) * kHidden) : nullptr, long(kDrTaps) * kHidden, c.n, pf_, c.s);
     };
@@ -879,6 +924,11 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     const char* e = std::getenv(PLUS_ENV("MOE_PF_GROUPS"));
     pfg_ = std::clamp(e && *e ? std::atoi(e) : 4, 1, kPfGroupsMax);
   }
+  // P4510 / P4511: a prefill_8bit prompt chunk in lanes — x / sa as their consumer's 8-bit operand rows (x's rows are
+  // then kOpRow bytes for the SP gathers; the eager, decode and sync-mode plans keep the bf16 rows)
+  const bool q8rows = moe_q8(pf) >= 0 && !lanes_.empty();
+  opx_ = q8rows && patch::on(patch::pf_opx), opsa_ = q8rows && patch::on(patch::pf_opsa);
+  prog_.set_row(bx_, opx_ ? long(kOpRow) : long(kHidden) * 2);
   // P4501 graph_set: a graph step's sequences padded to the slots with sequences of no rows (the attention skips them;
   // every other launch is sized by M and R) — its launches hold no B, the key carries P2910's tile instead; and once
   // warm_graphs froze the serving set (with this patch state), a shape outside it runs eagerly and is not kept

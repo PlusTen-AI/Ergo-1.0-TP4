@@ -63,4 +63,25 @@ void moe_shared_down(const MoeSharedW& SW, const bf16* sa, long lsa, int T, Exl3
   exl3_linear(SW.down, kind, sa, T, int(lsa), sd, s, ws, int(lsd));
 }
 
+// P4511 (moe.h): the up quarter into scratch, then the down's operand of this rank's columns from bf16(relu(su)²) —
+// the library's operand kernel with the relu² in front (one pass over su, as k_relu2's)
+void moe_shared_up_q8(const MoeSharedW& SW, const bf16* y, int T, Exl3Kind kind, int rank, bf16* su, long lsu, uint8_t* oq,
+                      long ldq, void* ws, cudaStream_t s) {
+  if (T <= 0) return;
+  shapes(SW);
+  if (lsu < kMoeSIQ || lsu % 8 || rank < 0 || rank >= kMoeWorld || ldq < kMoeSaQ8Row)
+    qlog::fail("moe", "shared up (operand rows): lsu %ld, rank %d, ldq %ld", lsu, rank, ldq);
+  exl3_linear(SW.up, kind, y, T, kMoeH, su, s, ws, int(lsu));
+  exl3_operand8(SW.down, kind, su, T, int(lsu), rank * kMoeSIQ, kMoeSIQ, oq, ldq, reinterpret_cast<float*>(oq + kMoeSI),
+                ldq, s, kExl3PreRelu2);
+}
+
+void moe_shared_down_q8(const MoeSharedW& SW, const uint8_t* oq, long ldq, int T, Exl3Kind kind, bf16* sd, long lsd,
+                        cudaStream_t s) {
+  if (T <= 0) return;
+  shapes(SW);
+  if (ldq < kMoeSaQ8Row || lsd < kMoeHQ || lsd % 4) qlog::fail("moe", "shared down (operand rows): ldq %ld, lsd %ld", ldq, lsd);
+  exl3_linear_q8(SW.down, kind, oq, ldq, reinterpret_cast<const float*>(oq + kMoeSI), ldq, T, sd, s, int(lsd));
+}
+
 }  // namespace PLUS_NS

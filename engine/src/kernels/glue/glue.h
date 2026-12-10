@@ -42,6 +42,19 @@ void attn_gate(const bf16* a, long lda, const GateArgs& g, float* h, long ldh, b
 // mo is m itself, ldm = 8192)
 void ffn_gate(const bf16* mo, long ldm, const GateArgs& g, float* h, long ldh, bf16* x, long ldx, bf16* tap, long ldt,
               int M, bool dec, cudaStream_t s);
+// P4510 — x as the next projection's 8-bit operand (a prompt chunk under prefill_8bit; kernels/exl3 exl3_dense.h "rows
+// layout"): the same boundary, but instead of x = bf16(rms(h') · w_next) the row holds that x's operand for the EXL3
+// linear whose input signs are suh [8192] fp16 — form 0 int8 / 1 fp8 (fmt_exl3.cuh Q8Form): 8192 bytes (q8_slot order),
+// then its 64 blocks' {s, zs} — row m at xq + m · ldq bytes (ldq ≥ kGlueQ8Row, 16-byte aligned). Bitwise
+// exl3_rotate8(…, x) of the bf16 form's x (q8_pf.cuh's rule in the row kernel's thread layout), so that linear fed with
+// it (exl3_linear_q8) gives the bits it gives on x; h and tap exactly as the bf16 form. ffn_gate_q8: the dense form
+// only (g.w_sh null).
+constexpr int kGlueQ8Row = kHidden + kHidden / 16;  // 8,704 B
+void ffn_gate_q8(const bf16* mo, long ldm, const GateArgs& g, float* h, long ldh, const half* suh, int form, uint8_t* xq,
+                 long ldq, bf16* tap, long ldt, int M, cudaStream_t s);
+void embed_out_q8(const float* e, long ld, float* h, const float* w, const half* suh, int form, uint8_t* xq, long ldq,
+                  int M, cudaStream_t s);
+
 // x = bf16(rms(h) · w) (no gate)
 void rms_bf16(const float* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s);
 

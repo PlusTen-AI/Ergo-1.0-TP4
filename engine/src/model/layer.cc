@@ -182,6 +182,10 @@ void l_up_part8(const Layer& l, MoeScratch* sc, int M, int m0, int m1, int fm, u
 void l_down_part8(const Layer& l, MoeScratch* sc, const uint8_t* xgm, int M, int m0, int m1, int fm, cudaStream_t s) {
   moe_down_part8(l.moe, sc, xgm, M, m0, m1, fm, s);
 }
+void l_comb_at(const Layer& l, MoeScratch* sc, int t0, const float* ss, const bf16* sd, const int* ids, const float* wts,
+               int M, bf16* m, long ldm, cudaStream_t s) {
+  moe_combine(l.moe, l.sh.snorm, sc, ss, sd, kHiddenR, ids, wts, M, m, ldm, s, t0);
+}
 
 void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, const int* ids, const float* wts, int M,
             bf16* m, long ldm, cudaStream_t s) {
@@ -190,6 +194,22 @@ void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, con
 
 void l_ffn_out(const Layer& l, const bf16* m, float* h, bf16* x, bf16* tap, long ldt, int M, bool pf, cudaStream_t s) {
   ffn_gate(m, kHidden, l.fg, h, kHidden, x, kHidden, tap, ldt, M, !pf, s);  // (fg.w_sh null: the dense form, m as is)
+}
+
+// ---- P4510 / P4511 (layer.h) ----------------------------------------------------------------------------------------
+static_assert(kOpRow == kGlueQ8Row && kOpRow == kMoeSaQ8Row, "one operand row for 8192-in linears");
+void l_ffn_out8(const Layer& l, const bf16* m, float* h, const half* suh, int fm, uint8_t* xq, bf16* tap, long ldt, int M,
+                cudaStream_t s) {
+  ffn_gate_q8(m, kHidden, l.fg, h, kHidden, suh, fm, xq, kOpRow, tap, ldt, M, s);
+}
+void l_qkv8(const Layer& l, const uint8_t* xq, int M, int fm, bf16* qkv, cudaStream_t s) {
+  exl3_linear_q8(l.qkv, exl3_kind8(fm), xq, kOpRow, reinterpret_cast<const float*>(xq + kHidden), kOpRow, M, qkv, s);
+}
+void l_sup8(const Layer& l, const bf16* y, int M, int rank, int fm, bf16* su, uint8_t* oq, void* ws, cudaStream_t s) {
+  moe_shared_up_q8(l.sh, y, M, Exl3Kind(exl3_kind8(fm)), rank, su, kSharedR, oq, kOpRow, ws, s);
+}
+void l_sdown8(const Layer& l, const uint8_t* oq, int M, int fm, bf16* sd, cudaStream_t s) {
+  moe_shared_down_q8(l.sh, oq, kOpRow, M, Exl3Kind(exl3_kind8(fm)), sd, kHiddenR, s);
 }
 
 }  // namespace PLUS_NS

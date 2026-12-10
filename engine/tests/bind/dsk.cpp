@@ -314,7 +314,8 @@ bool nvfp4_same(torch::Tensor w, torch::Tensor codes, torch::Tensor scales, doub
   const int n = int(w.size(0)), k = int(w.size(1));
   Lin a = lin_make_nvfp4(n, k, reinterpret_cast<const bf16*>(w.data_ptr()));
   Lin b = lin_load_nvfp4(n, k, codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), float(g));
-  const size_t nw = size_t(a.npad) * k / 2, ns = size_t(a.npad) * (k / 32) * 32;
+  // scales: 32 B a (16-row tile, k32 block) — npad · k / 16 bytes (kernels/linear nvfp4_upload)
+  const size_t nw = size_t(a.npad) * k / 2, ns = size_t(a.npad) / 16 * (k / 32) * 32;
   std::vector<uint8_t> x(nw), y(nw), u(ns), v(ns);
   CUDA_CHECK(cudaMemcpy(x.data(), a.w, nw, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(y.data(), b.w, nw, cudaMemcpyDeviceToHost));

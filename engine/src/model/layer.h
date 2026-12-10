@@ -111,11 +111,31 @@ void l_down8(const Layer& l, MoeScratch* sc, const uint8_t* xg, const bf16* sd, 
 void l_up_part8(const Layer& l, MoeScratch* sc, int M, int m0, int m1, int fm, uint8_t* xm, long ldm, cudaStream_t s);
 void l_down_part8(const Layer& l, MoeScratch* sc, const uint8_t* xgm, int M, int m0, int m1, int fm, cudaStream_t s);
 void l_ss(MoeScratch* sc, const bf16* sd, int M, float* ss, cudaStream_t s);
+// l_comb (below) on rows [t0, t0 + M) of the chain in sc (P4502: a prefill lane; ss, sd, ids, wts, m given at row t0)
+void l_comb_at(const Layer& l, MoeScratch* sc, int t0, const float* ss, const bf16* sd, const int* ids, const float* wts,
+               int M, bf16* m, long ldm, cudaStream_t s);
 // the all-reduced ss, yq (sc), sd, ids, wts → m's quarter (row stride ldm: e.g. its piece of m [M][8192] in place)
 void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, const int* ids, const float* wts, int M,
             bf16* m, long ldm, cudaStream_t s);
 // m [M][8192] (layer 0: the all-reduced dn; MoE: the gathered combine), h → h, x (next layer / final norm), tap (null:
 // none) — row m's 8192 columns at tap + m · ldt (the drafter's taps buffer: ldt = 5 · 8192)
 void l_ffn_out(const Layer& l, const bf16* m, float* h, bf16* x, bf16* tap, long ldt, int M, bool pf, cudaStream_t s);
+
+// ---- P4510 pf_opx / P4511 pf_opsa: 8-bit operands written by the producer (prompt chunks under prefill_8bit, lanes
+// plans; fm = moe_q8's form). A row = [8192 operand bytes][64 {s, zs}] (kernels/exl3 exl3_dense.h "rows layout",
+// kOpRow bytes, rows contiguous): bitwise what the consumer's own operand pass makes of the bf16 rows (exl3_rotate8),
+// so every bit after it is unchanged — the rank that makes a row writes it, and that is what the model gathers.
+constexpr int kOpRow = kHidden + kHidden / 16;  // 8,704 B (a bf16 row: 16,384)
+inline int exl3_kind8(int fm) { return fm == 0 ? kExl3Prefill8 : kExl3PrefillF8; }
+// l_ffn_out with x as the operand rows xq of the next wqkv (suh: that wqkv's input signs); h and tap as l_ffn_out
+void l_ffn_out8(const Layer& l, const bf16* m, float* h, const half* suh, int fm, uint8_t* xq, bf16* tap, long ldt, int M,
+                cudaStream_t s);
+// l_qkv on x's operand rows
+void l_qkv8(const Layer& l, const uint8_t* xq, int M, int fm, bf16* qkv, cudaStream_t s);
+// l_sup with, in place of saq, rank r's part of the shared down's operand rows oq (bytes [2048 r, …), blocks [16 r, …));
+// su [M][2048]: scratch (the up quarter before relu²)
+void l_sup8(const Layer& l, const bf16* y, int M, int rank, int fm, bf16* su, uint8_t* oq, void* ws, cudaStream_t s);
+// l_sdown on the gathered operand rows
+void l_sdown8(const Layer& l, const uint8_t* oq, int M, int fm, bf16* sd, cudaStream_t s);
 
 }  // namespace PLUS_NS
