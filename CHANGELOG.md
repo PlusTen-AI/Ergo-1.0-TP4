@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.3 — 2026-12-10
+- prompt chunks of 4,096 rows or more run in four lanes (two before; `ERGO_PF_LANES` as before): a 4,096-row chunk 2,613 → 2,493 ms at position 0 and 3,199 → 3,082 ms at 131,072 on four nodes (int8 prompt chunks + FP8 prompt attention), the same bits (logit rows, the step after and the drafter's round compared at both positions); the KV pool as before (a 1M-token request with ~1.3 GiB to spare)
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.2 — 2026-12-09
 - common: no thinking budget at any effort level (thinking on or off, as the other engines)
 - image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

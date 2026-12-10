@@ -858,7 +858,9 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     graph = patch::on(patch::step_graph);
   } else if (pf && B == 1 && M >= 2048 && !sync && patch::on(patch::pf_lanes)) {
     const char* e = std::getenv(PLUS_ENV("PF_LANES"));
-    const int want = std::clamp(e && *e ? std::atoi(e) : 2, 2, 8);
+    // four lanes from 4096 rows (12-10, four nodes, int8 + FP8 attention: 2,610 → 2,490 ms at 0, 3,193 → 3,080 at
+    // 131,072; three lanes 2,552 / 3,175); two below (2048 rows: three, four and six lanes measured no gain, 12-07)
+    const int want = std::clamp(e && *e ? std::atoi(e) : (M >= 4096 ? 4 : 2), 2, 8);
     lanes_.plan(M, want, 64);
     lanes_.odd_last = true;  // (P261: the last lane's rows need not split in 4; kRowSlack rows past the step)
     if (lanes_.n() >= 2) {
