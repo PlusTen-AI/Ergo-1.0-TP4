@@ -44,7 +44,7 @@ ap.add_argument("--top", default="/models/Ergo-EXL3-3.08bpw/top.safetensors")
 ap.add_argument("--spec", action="store_true", help="6. only: core/spec rounds with temperature-only drafts at top_p "
                 "0.99 — drafts verified, the first token's distribution = the target's truncated one")
 a = ap.parse_args()
-SRC = ["src/model/draft.cc", "src/core/drafter.cc", "src/kernels/dsk/dsk.cu", "src/kernels/linear/linear.cu",
+SRC = ["src/model/draft.cc", "src/core/drafter.cc", "src/kernels/dsk/dsk.cu", "src/kernels/dsk/dfl2.cu", "src/kernels/linear/linear.cu",
        "src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu", "src/kernels/misc/misc.cu", "src/core/spec.cc",
        "src/core/step.cc", "src/core/stage.cc", "src/core/weights.cc", "src/model/patches.cc"]
 LM = ext.load("dsk", SRC, log="/tmp/build-dsk.log", ldflags=["-lcuda"])
