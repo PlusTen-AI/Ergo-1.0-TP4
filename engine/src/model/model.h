@@ -31,6 +31,7 @@
 #include "core/spec.h"
 #include "core/step.h"
 #include "core/weights.h"
+#include "kernels/lp/lp.h"
 #include "kernels/sample/sample.h"
 #include "model/draft.h"
 #include "model/layer.h"
@@ -111,6 +112,9 @@ class Engine {
   size_t kv_sole(int slot) const { return cache_->sole(slot); }
   size_t kv_shared(long q) const { return cache_->share_maps(q); }
   size_t kv_copies(long q) const { return cache_->share_copies(q); }
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   std::vector<double> mem_free();  // MemAvailable GiB of every rank (a collective)
   // iface mem_reclaim (mirrored: every rank at the same call, so the ranks' graph caches stay alike): the step graphs
   // (not P4501's frozen set: sized before the pool, it never grows) and the drafter's destroyed — a shape runs eagerly
@@ -130,6 +134,7 @@ class Engine {
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
+  std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made at its first call)
   std::unique_ptr<KvPool> pool_;
   std::unique_ptr<Caches> cache_;
   Alloc dev_;                          // the loader's device memory
