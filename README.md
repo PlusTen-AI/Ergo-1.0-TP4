@@ -60,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.10** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
@@ -241,7 +241,7 @@ of the verified drafts the target kept.
 only the speed, not the numbers a prompt is read with.
 
 - The next turn reuses the cold prompt's cache (its first 10,873 / 10,974 tokens) and reads only the new ones.
-- Prompts are read one at a time in chunks (4,096 rows in 1.1); requests that are decoding run a round between chunks,
+- A prompt is read in chunks (4,096 rows in 1.1); prompts that arrive together take turns, one chunk each (the one served longest ago first); requests that are decoding run a round between chunks,
   so a running reply waits ~3–4 s while another prompt's chunk is read (`server.decode_chunk` reads it in pieces).
 
 ### 8-bit prompt chunks
