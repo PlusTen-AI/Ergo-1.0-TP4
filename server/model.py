@@ -8,7 +8,7 @@ NAME = "Amazon-FMR/Ergo"
 # the model's positions (config.json max_position_embeddings 1,048,576); server.context must be within it
 MAX_CONTEXT = 1048576
 
-# ranks the engine builds for: TP4 on the ring A–B–C–D (heads, the dense intermediate, the head's vocabulary and the
+# ranks the engine builds for: TP4 on a ring of four nodes (heads, the dense intermediate, the head's vocabulary and the
 # embedding in quarters; every routed expert and the shared expert by output quarter — rules "ergo-split 2") — init
 # fails for any other world
 WORLDS = (4,)

@@ -7,7 +7,7 @@
 #                   node) — config.json, tokenizer files,
 #                   generation_config.json, chat_template.jinja (Amazon-FMR/Ergo-bf16 @173c7520), layer-NNN /
 #                   top .safetensors; the 4-bit drafter in its draft/ folder ([model] draft_dir)
-#   cluster.world   4: the ring A–B–C–D (rank 0 = A)
+#   cluster.world   4: a ring of four nodes (rank 0 = the head)
 #   server.slots    every DSpark round verifies all decoding sequences in one target step (9 rows each). A slot's rings
 #                   come from the KV pool as it grows, at most 147 MiB a node (the 48 sliding layers' 576-row bf16 rings
 #                   27, the drafter's 5 rings 120: K e4m3 ‖ V bf16)

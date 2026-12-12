@@ -11,7 +11,7 @@ Compared on rank 0: KL, top-1 agreement, the true next token's NLL. Through tool
 tools/pair.sh ABCD:
   tools/pair.sh ABCD tools/tpn.sh q8kl python3 engine/tests/tp4_q8kl.py --model /models/Ergo-1.0-EXL3-2.90bpw-TP4 \
       --tokens scratch/tokens.json,scratch/tools-tokens.json --long
-Token files: {"rows": [{"kind", "ids", "count": n | [0/1 a position]}]} (results/runs/2026-12-08-ergo-rq/kl)."""
+Token files: {"rows": [{"kind", "ids", "count": n | [0/1 a position]}]}."""
 import argparse
 import json
 import math

@@ -60,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.12** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
@@ -436,8 +436,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 are shaped like vLLM's. A request that sends no sampling fields gets the checkpoint's `generation_config.json`
 (temperature 1.0, top_p 0.99, the model card's values).
 
-**Thinking.** Ergo always reasons unless told not to; the reasoning comes back as `reasoning_content` (and
-`reasoning`). The model has one reasoning effort ("fixed reasoning effort" on its card): thinking is on or off, and a
+**Thinking.** Ergo always reasons unless told not to; the reasoning comes back as `reasoning`. The model has one reasoning effort ("fixed reasoning effort" on its card): thinking is on or off, and a
 client's effort names map onto that.
 
 | reasoning_effort | thinking |
@@ -469,7 +468,7 @@ list across the plus engines (common 1–999, formats 1000s, blocks 2000s, draft
 
 | Patches | What they do |
 | --- | --- |
-| 1, 76, 77, 79, 118–120, 131, 708–710 | RDMA all-reduces and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture); the ring's large all-reduces as reduce-scatter + all-gather posts, rails by direction; a prompt lane's gather that only sequence-parallel ops read as a row exchange (each rank receives its own rows only) |
+| 1, 76, 77, 79, 118–120, 131, 133, 708–710 | RDMA all-reduces and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture); the ring's large all-reduces as reduce-scatter + all-gather posts, rails by direction; a prompt lane's gather that only sequence-parallel ops read as a row exchange (each rank receives its own rows only) |
 | 4, 13, 61, 98, 114–115, 165, 670–671, 772–773, 900 | The common linears (the drafter's): prefill tiles, a lossless 12-bit copy of bf16 weights, small-step kernels, paired and grouped launches, kernel choices from the model's measured table |
 | 1300–1314, 4510–4511 | EXL3 linears (attention, the shared expert, the first layer, the head): PDL, K-split partials with their finish, register-deep groups, prefill tiles, paired launches and fused epilogues, mid-size verify kernels, a 1–64-row kernel that rotates the rows once and streams the weights ahead, a 128 × 128 prefill tile; in 8-bit prompt chunks the wqkv and shared-down operand rows written by the kernel that produces them and gathered as 8-bit rows |
 | 16, 19, 168, 230, 684, 803–805 | Block verification, sparse logits (each rank's top-64 of its vocabulary quarter), copy drafts, verify lengths by cost, by a stopping rule, by the drafts' confidences, by the tokens a sequence may still emit, jointly |
@@ -482,7 +481,7 @@ list across the plus engines (common 1–999, formats 1000s, blocks 2000s, draft
 | 2900, 2902, 2905, 2910–2912 | Attention: decode launch order and prefetch, page lookups a tile, the decode row tile by a sequence's rows (a 9-row verify reads its keys once), the prefill core's two warp groups taking turns on the tensor cores (one turn a key tile) and its exact shortcuts |
 | 2950, 4500, 4502 | The routed experts' prefill: the decoded weight tile as the MMA's A operand, the up's input rotation in shared memory; up and down in four expert ranges, each range's all-gather under the next range's up; the combine lane by lane, each lane's output sent right after it |
 
-Off by default: 230, 684, 708, 772, 773 — not faster where they were measured, or not used with `decode.gate`.
+Off by default: 133, 230, 684, 708, 772, 773 — not faster where they were measured, or not used with `decode.gate`.
 
 ## Layout
 

@@ -179,7 +179,7 @@ Tell the person:
   chunks"): `prefill_8bit = "off"` and `prefill_attn_fp8 = false` under `[server]` in `serve.local.toml` turn it off.
 - Thinking is on by default (Ergo always reasons unless told not to). The model has one reasoning effort, so thinking
   is on or off: `reasoning_effort: "none"` = off; every other effort name, or none sent = on. The reasoning comes back
-  as `reasoning_content`.
+  as `reasoning`.
 - Text only: Ergo takes no images.
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart` — all on the head; they act on all four.

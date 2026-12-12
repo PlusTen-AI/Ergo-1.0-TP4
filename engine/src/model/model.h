@@ -1,4 +1,4 @@
-// model.h — Ergo on this rank (TP4 on the ring A–B–C–D), the target model on the frame (core/program + core/cache +
+// model.h — Ergo on this rank (TP4 on a ring of four nodes), the target model on the frame (core/program + core/cache +
 // core/spec). Kernels: kernels/exl3 (common dense EXL3 library: wqkv, wo, shared / dense FFN, head), kernels/attn
 // (sliding 512 + full GQA, FP8 KV), kernels/moe (router + every expert's quarter, the combine), kernels/glue (norms,
 // residual gates, the embedding). The forward (model.cc) is an op table per layer kind in the reference's eager order

@@ -1,5 +1,5 @@
 // engine.cpp — the binding of the whole engine (model/model.h), iface 1 (docs/iface.md): one TP4 rank per process
-// (ranks 0 … 3 on the ring A–B–C–D; cfg.links: this rank's rails). Kind table (iface §1.3) — the kind picks the
+// (ranks 0 … 3 on a ring of four nodes; cfg.links: this rank's rails). Kind table (iface §1.3) — the kind picks the
 // kernels, never the row count:
 //   fill(PROMPT) · step(LAST) · run(LAST)                          prefill-kind: prefill kernels
 //   fill(INJECT) · step(INJECT / DECODE / VERIFY) · run(DECODE)    decode-kind: decode / verify kernels (≤ 64 rows a
