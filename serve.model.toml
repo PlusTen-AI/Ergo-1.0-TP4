@@ -3,7 +3,7 @@
 #
 # The model, for the common settings' descriptions:
 #   paths.weights   on each node its rank's part of Plus-Ten/Ergo-EXL3-2.90bpw (HawkBearPig's 3.08 pack with 23 expert
-#                   matrices one bit narrower; EXL3 "ergoq-1", mul1; tools/split_tp4.py: Ergo-EXL3-2.90bpw-TP4, ~98 GiB a
+#                   matrices one bit narrower; EXL3 "ergoq-1", mul1; tools/split_tp4.py: Ergo-1.0-EXL3-2.90bpw-TP4, ~98 GiB a
 #                   node) — config.json, tokenizer files,
 #                   generation_config.json, chat_template.jinja (Amazon-FMR/Ergo-bf16 @173c7520), layer-NNN /
 #                   top .safetensors; the 4-bit drafter in its draft/ folder ([model] draft_dir)

@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.12 — 2026-12-12
+- the rank-part folder's name in the examples and defaults is `Ergo-1.0-EXL3-2.90bpw-TP4` (`plus.toml` ckpt, the `serve.model.toml` note, the TP4 check's default, the q8kl usage line) — the served pack (`Plus-Ten/Ergo-EXL3-2.90bpw` @ `4485f26c`) and its files are unchanged; a node keeps whatever folder `paths.weights` names
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.11 — 2026-12-12
 - common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does: a message's text parts reach a template that reads parts as a list, joined by "\n" otherwise (this engine's prompts are unchanged)
 - image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -7,7 +7,7 @@ short = "ergo"                      # C++ namespace, metric prefix ergo_, extens
 env = "ERGO"                        # environment ERGO_<SECTION>_<KEY>, ERGO_PATCHES, …; patches.def entries ERGO_PATCH(…)
 project = "ergo"                    # docker label project=…, the nodes' work folder
 served = "Amazon-FMR/Ergo"          # the official Hugging Face name served in the API
-ckpt = "Ergo-EXL3-2.90bpw-TP4"     # the checkpoint folder (/models/<ckpt> in the containers): each node holds only its own rank part of the EXL3 pack
+ckpt = "Ergo-1.0-EXL3-2.90bpw-TP4" # the checkpoint folder (/models/<ckpt> in the containers): each node holds only its own rank part of the EXL3 pack
 image = "ergo-plus"                 # image name: ergo-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
 container = "ergo-tp4-plus"         # the server's container (the development server: ergo-tp4-plus-dev)
 # stem = "xx"                       # optional (default short): owned_by <stem>-engine, .<stem>-download, <stem>-… tool names

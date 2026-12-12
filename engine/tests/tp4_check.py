@@ -28,7 +28,7 @@ import iface  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--model", default="/models/Ergo-EXL3-3.08bpw-TP4")
+ap.add_argument("--model", default="/models/Ergo-1.0-EXL3-2.90bpw-TP4")
 ap.add_argument("--prompts", default=os.path.join(HERE, "tp4_prompts.json"), help="prompts.json of tools/ref")
 ap.add_argument("--ref", default="/work/ref")
 ap.add_argument("--names", default="code,reason,tools,long")
