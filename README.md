@@ -60,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
@@ -436,7 +436,8 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 are shaped like vLLM's. A request that sends no sampling fields gets the checkpoint's `generation_config.json`
 (temperature 1.0, top_p 0.99, the model card's values).
 
-**Thinking.** Ergo always reasons unless told not to; the reasoning comes back as `reasoning`. The model has one reasoning effort ("fixed reasoning effort" on its card): thinking is on or off, and a
+**Thinking.** Ergo always reasons unless told not to; the reasoning comes back as `reasoning_content` (and
+`reasoning`). The model has one reasoning effort ("fixed reasoning effort" on its card): thinking is on or off, and a
 client's effort names map onto that.
 
 | reasoning_effort | thinking |
