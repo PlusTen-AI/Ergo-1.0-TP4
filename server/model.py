@@ -2,6 +2,9 @@
 model-independent, docs/iface.md §2). Import has no side effects, stdlib only."""
 import os
 
+import dspark_cost  # (common server/: P805's round-cost table)
+import names  # (common server/: plus.toml)
+
 # the banner's engine name
 NAME = "Amazon-FMR/Ergo"
 
@@ -20,6 +23,9 @@ DRAFTER = "dspark"
 
 # rows of one sequence in one verify step at most: a copy round's (decode.copy_rows ≤ 64; a DSpark round's 9)
 VERIFY_ROWS = 64
+# rows of the whole verify step at most: the decode-kind MoE's cap (kernels/moe/moe.cu kMoeDecMax 128) — slots ×
+# (drafts + 1) must fit (8 drafts: ≤ 14 slots)
+STEP_ROWS = 128
 
 # a sampling sequence's drafts are drawn from the drafter's distribution (spec_accept / P016 on the rows they were drawn
 # from)
@@ -40,7 +46,6 @@ PATCH_FIXED = {
     "kv_pool": "init (the pool made at start)",
     "lin12_prefill": "load (no bf16 linears)",
     "copy_draft": "server (scheduler: copy drafts)",
-    "verify_cost": "server (scheduler: VerifyCost)",
     "embed_split": "load (P702: the table's vocabulary quarter on each rank; off does not fit)",
     "sparse_logits": "init (P019: the round loop's target hooks, made at draft_init)",
     "strict_think": "init (P807: the rule set when the round loop is made, draft_init)",
@@ -63,65 +68,55 @@ ROUND_VERIFY_MS = {}
 ROUND_REST_MS = ()
 
 
-def _lerp(pts, x):
-    """y at x on the polyline through pts ((x, y), … by x), extended along its end segments"""
-    if len(pts) == 1:
-        return pts[0][1]
-    i = 1
-    while i < len(pts) - 1 and x > pts[i][0]:
-        i += 1
-    (x0, y0), (x1, y1) = pts[i - 1], pts[i]
-    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-
-
 def round_cost(slots, rmax, verify=None, rest=None):
     """ms of a DSpark round for B = 1 … slots sequences and R = 0 … rmax verify rows, flattened [B][R] (the engine's
-    spec_round_cost; R < B cannot happen: ms(B, B) there)"""
-    verify, rest = verify or ROUND_VERIFY_MS, rest or ROUND_REST_MS
-    bs, out = sorted(verify), []
-    for B in range(1, slots + 1):
-        lo = max([b for b in bs if b <= B], default=bs[0])
-        hi = min([b for b in bs if b >= B], default=bs[-1])
-        w = 0.0 if hi == lo else (B - lo) / (hi - lo)
-        e = _lerp(sorted(rest), B)
-        for R in range(rmax + 1):
-            r = max(R, B)
-            out.append((1 - w) * _lerp(verify[lo], r) + w * _lerp(verify[hi], r) + e)
-    return out
+    spec_round_cost; server/dspark_cost.py over this model's tables)"""
+    return dspark_cost.round_cost(slots, rmax, verify or ROUND_VERIFY_MS, rest or ROUND_REST_MS)
 
 
 def draft_args(S):
     """draft_init's args (engine/tests/bind/engine.cpp): gate (P803: > 0 a sequence's drafts while Π σ(conf) ≥ gate;
-    < 0 P805 — the round's lengths together by round_cost / rmax; 0 every draft) and P684's fixed count (the block).
-    decode.verify "gate": decode.gate; "cost": the table (ROUND_VERIFY_MS must be measured). S None (tests): every
-    draft verified."""
+    < 0 P805 — the round's lengths together by round_cost / rmax; 0 every draft), P684's fixed count (the block) and
+    its rule (serve.model.toml [decode] spec_th: drafts 2 … 8 — P809's greedy thresholds the same, the binding's
+    spec_rule; spec_solo; ERGO_SPEC_TH / ERGO_SPEC_THG win). decode.verify "gate": decode.gate; "cost": the table
+    (ROUND_VERIFY_MS must be measured). S None (tests): every draft verified by the gate, P684's rule as
+    serve.model.toml's."""
+    rule = _spec_rule(S)
     if S is None:
-        return {"gate": 0.0, "fixed": DRAFTS}
+        return dict(rule, gate=0.0)
     dc, slots = S["decode"], S["server"]["slots"]
     v = dc.get("verify", "gate")
-    if v not in ("cost", "gate"):
-        raise ValueError(f"decode.verify must be \"cost\" or \"gate\", got {v!r}")
+    dspark_cost.check_verify(v)
     if v == "gate":
-        return {"gate": float(dc.get("gate", 0.0)), "fixed": DRAFTS}
+        return dict(rule, gate=float(dc.get("gate", 0.0)))
     if not ROUND_VERIFY_MS or not ROUND_REST_MS:
         raise ValueError("decode.verify \"cost\" needs server/model.py ROUND_VERIFY_MS / ROUND_REST_MS (not measured)")
-    rmax = slots * (DRAFTS + 1)
-    return {"gate": -1.0, "round_cost": round_cost(slots, rmax), "rmax": rmax, "fixed": DRAFTS}
+    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    return dict(rule, gate=-1.0, round_cost=round_cost(slots, rmax), rmax=rmax)
+
+
+def _spec_rule(S):
+    """P684's rule from [decode] spec_th / spec_solo (S None: serve.model.toml's defaults), the fixed count the block"""
+    if S is None:
+        import settings  # (server/settings.py, stdlib only)
+        S = settings.defaults()[0]
+    dc = S["decode"]
+    return {"th": [float(x) for x in dc.get("spec_th", [])], "solo": int(dc.get("spec_solo", 0)), "fixed": DRAFTS}
 
 
 def verify_note(S):
     """the start line's words for how a round's drafts are verified"""
     dc = S["decode"]
-    return ("verify lengths by cost (P805)" if dc.get("verify", "gate") == "cost"
-            else f"verify gate {float(dc.get('gate', 0.0))} a sequence (P803)")
+    return dspark_cost.verify_note(dc.get("verify", "gate"), dc.get("gate", 0.0))
 
 
 def init_extra(S):
     """init's cfg.extra: draft_dir — the 4-bit drafter's folder (tools/draft_q4.py) as the engine sees it: [model]
-    draft_dir, or empty = <the checkpoint>/draft (beside the rank's files). S None (tests): /models/Ergo-dspark-q4.
+    draft_dir, or empty = <the checkpoint>/draft (beside the rank's files). S None (tests): the same folder of the
+    default checkpoint (plus.toml ckpt), /models/<ckpt>/draft.
     (server.prefill_8bit reaches the engine in the same extra: the common server adds it.)"""
     if S is None:
-        return {"draft_dir": "/models/Ergo-dspark-q4"}
+        return {"draft_dir": f"/models/{names.CKPT}/draft"}
     d = S.get("model", {}).get("draft_dir", "")
     return {"draft_dir": d or f"/models/{os.path.basename(S['paths']['weights'].rstrip('/'))}/draft"}
 

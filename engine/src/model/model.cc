@@ -54,6 +54,7 @@
 
 #include "core/iface.h"
 #include "core/log.h"
+#include "core/mem.h"
 #include "core/stage.h"
 #include "kernels/misc/misc.h"
 #include "model/patches.h"
@@ -77,44 +78,12 @@ constexpr size_t kStackBytes = 256;  // the CUDA stack a thread (default 1 KiB: 
                                      // of this engine's kernels is 160 B, and the driver raises it for a kernel that
                                      // needs more)
 
-double mem_available_gib() {
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
-  char k[64], u[8];
-  long v = -1, x;
-  while (std::fscanf(f, "%63s %ld %7s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemAvailable:")) v = x;
-  std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
-  return v / 1048576.0;
-}
-// [rank 0's v, rank 1's v, …]: a 4-byte all-gather on s (every rank calls it)
-std::vector<double> all_ranks(Comm& c, float v, cudaStream_t s) {
-  const int W = c.world();
-  float* d = nullptr;
-  CUDA_CHECK(cudaMalloc(&d, (W + 4) * sizeof(float)));
-  CUDA_CHECK(cudaMemcpyAsync(d + W, &v, 4, cudaMemcpyHostToDevice, s));
-  c.all_gather_f32(d + W, d, 1, s);
-  std::vector<float> h(W);
-  CUDA_CHECK(cudaMemcpyAsync(h.data(), d, W * 4, cudaMemcpyDeviceToHost, s));
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  CUDA_CHECK(cudaFree(d));
-  return std::vector<double>(h.begin(), h.end());
-}
 POp op(std::string n, std::vector<int> rd, std::vector<int> wr, Rows rows) {
   POp o;
   o.name = std::move(n), o.reads = std::move(rd), o.writes = std::move(wr), o.rows = rows;
   o.sp = false;  // P261: only the row-wise boundaries and the router (named below)
   o.pdl = [](int) { return true; };  // every launch may be programmatic (P1300 EXL3, P380 attention / glue, P077)
   return o;
-}
-template <class T>
-T* dzero(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  CUDA_CHECK(cudaStreamSynchronize(nullptr));
-  return p;
 }
 void exl3_range(const Exl3Lin& m, std::vector<L2Range>& v) {
   if (m.trellis) v.push_back(L2Range{m.trellis, size_t(m.in) * m.out * m.bits / 8});
@@ -227,6 +196,7 @@ dsk::Switches Engine::sw() const {
   dsk::Switches w;
   w.graph = patch::on(patch::draft_graph), w.pdl = patch::on(patch::dsp_pdl), w.agree = patch::on(patch::draft_agree);
   w.ctx_pin = patch::on(patch::dsp_ctx_pin), w.adapt = patch::on(patch::spec_adapt);
+  w.greedy = patch::on(patch::spec_greedy);  // P809 (with P684)
   return w;
 }
 
@@ -1087,17 +1057,16 @@ long Engine::ckpt_share(int dst, int id) {
   return q;
 }
 
-std::vector<double> Engine::mem_free() { return all_ranks(*comm_, float(mem_available_gib()), s_); }
+std::vector<double> Engine::mem_free() { return PLUS_NS::mem_free(*comm_, s_); }
 
 double Engine::mem_reclaim(const std::function<void()>& also) {
-  const double before = mem_available_gib();
-  CUDA_CHECK(cudaDeviceSynchronize());  // (no graph launch in flight)
-  // (P4501's frozen set is sized into the pool and never grows: dropping it would only defer its next captures)
-  if (!warm_) graphs_.clear();
-  if (dr_) dr_->d.drop_graphs();
-  if (also) also();
-  CUDA_CHECK(cudaDeviceSynchronize());
-  return mem_available_gib() - before;
+  return PLUS_NS::mem_reclaim(
+      [this] {
+        // (P4501's frozen set is sized into the pool and never grows: dropping it would only defer its next captures)
+        if (!warm_) graphs_.clear();
+        if (dr_) dr_->d.drop_graphs();
+      },
+      also);
 }
 
 // P4501 graph_set — the serving set of step graphs (iface kv_pool_init's warm-up, every rank the same calls): every
@@ -1166,22 +1135,7 @@ void Engine::warm_graphs() {
 }
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
-  if (!pool_) return 0;
-  const double held = double(cache_->total_chunks()) * KvPool::kChunk / 1073741824.0;
-  const auto f = all_ranks(*comm_, float(mem_available_gib() + held - reserve_gib), s_);
-  double gib = *std::min_element(f.begin(), f.end());
-  if (max_gib > 0) gib = std::min(gib, max_gib);
-  const size_t want = gib > 0 ? size_t(gib * 1073741824.0 / KvPool::kChunk) : 0;
-  if (want < cache_->need(16384))
-    qlog::fail("kv pool", "room for %.1f GiB of caches (after keeping %.1f GiB free) — not even one 16K-token sequence",
-               gib, reserve_gib);
-  if (!pool_->resize(std::max(want, cache_->total_chunks() - cache_->free_chunks())))
-    qlog::warn("kv pool", "resize to %zu chunks refused", want);
-  const size_t n = cache_->total_chunks();
-  qlog::ok("kv pool", "rank%d · %zu chunks · %.1f GiB · ≈ %.2fM tokens · MemAvailable now %.1f GiB", c_.rank, n,
-           n * double(KvPool::kChunk) / 1073741824.0, double(n) / double(cache_->need(c_.ctx)) * c_.ctx / 1e6,
-           mem_available_gib());
-  return n;
+  return PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
 }
 
 }  // namespace PLUS_NS

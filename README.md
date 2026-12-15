@@ -3,8 +3,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/model-Amazon%20Ergo-ffffff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/hardware-4x%20DGX%20Spark%20(GB10)%2C%20ring-bbbbbb?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/weights-EXL3%202.90%20bpw%20%7C%20FP8%20KV%20%7C%208--bit%20prompts-bbbbbb?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/quality-KL%20from%20BF16%20%E2%89%88%200.030%20(MXFP4%200.0250)-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/weights-EXL3%202.79%20bpw%20%7C%20FP8%20KV%20%7C%208--bit%20prompts-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/quality-KL%20from%20BF16%200.0245%20(MXFP4%200.0250)-bbbbbb?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/context-1M-bbbbbb?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/license-Apache%202.0-bbbbbb?style=flat-square&labelColor=000000">
 </p>
@@ -12,16 +12,14 @@
 **Amazon's Ergo (1.1T, 55B active) on four DGX Sparks at its full 1M-token context, computed the way the model's own
 vLLM code computes it.** The official MXFP4 checkpoint (626 GB) does not fit in four Sparks, and the official fast
 paths for this model are built for datacenter Blackwell, so this is an engine written for the model: an EXL3
-quantization (HawkBearPig's, with 23 expert matrices one bit narrower to leave room for 1M tokens) decoded in the
+quantization (made from the BF16 release with HawkBearPig's method, each routed expert at its own width) decoded in the
 kernels, attention heads and every one of the 256 experts split four ways over a switchless ring of four Sparks,
 Amazon's own DSpark drafter, two-rail RDMA on every cable. Each node holds and reads only its own quarter of the
 weights.
 
-**Close to Amazon's official 4-bit release, in the memory four Sparks have, with room for 1M tokens.** The served
-pack's KL divergence from the BF16 model is about 0.030 over all tokens: 0.0237 for HawkBearPig's 3.08 bpw pack it is
-built from (HawkBearPig's measurement) + 3/5 × 0.0110, the KL measured between the two packs ([Weights](#weights) shows
-why 3/5). Amazon's official MXFP4 checkpoint measures 0.0250 in HawkBearPig's measurement, at 626 GB; this pack is
-410 GB. Three things differ from Amazon's own checkpoint and serving defaults, all stated below: the weights are an
+**Closer to BF16 than Amazon's official 4-bit release, in the memory four Sparks have, with room for 1M tokens.** The
+served pack's KL divergence from the BF16 model is 0.0245 over all tokens on HawkBearPig's evaluation rows, where
+Amazon's official MXFP4 checkpoint measures 0.0250 (626 GB); this pack is 395.6 GB ([Weights](#weights)). Three things differ from Amazon's own checkpoint and serving defaults, all stated below: the weights are an
 EXL3 quantization of the BF16 model ([Weights](#weights)); the K/V cache of the 16 full-attention layers is FP8, the
 official vLLM recipe's setting; and prompts are read with 8-bit operands, lossy for the prompt's numbers only and off
 with one setting ([8-bit prompt chunks](#8-bit-prompt-chunks)).
@@ -60,17 +58,17 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.1.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
 the API; ranks 1–3 follow its steps. Text in, text out (Ergo reads no images).
 
-- **Near official-4-bit quality.** KL divergence from BF16 about 0.030 over all tokens — 0.0237 for HawkBearPig's
-  3.08 pack (0.0113 over the answers) + 3/5 × 0.0110, the KL between the two packs ([Weights](#weights)) — where
-  Amazon's official MXFP4 checkpoint measures 0.0250 in HawkBearPig's measurement. The pack keeps more bits where the
-  model is sensitive (attention, the shared expert, the first layers, the head at 5–6 bits) and 2–4 bits in the
-  routed experts.
+- **Official-4-bit quality or better.** KL divergence from BF16 0.0245 over all tokens on HawkBearPig's evaluation
+  rows (0.0248 over the final answers of 66 held-out conversations) — Amazon's official MXFP4 checkpoint measures
+  0.0250 on the same rows ([Weights](#weights)). The pack keeps more bits where the model is sensitive (attention, the
+  shared expert, the first layers, the head at 5–6 bits) and gives each routed expert its own width, 2–4 bits in
+  half-bit steps.
 - **The pack's precision, as stored, for every answer token.** Every linear — the routed experts, attention, the
   shared expert, the dense first layer, the head — runs as the pack stores it, an EXL3 trellis decoded in the kernel;
   the answer's tokens (decode, verify rounds, drafts) with 16-bit activations. The embedding, router, norms and
@@ -84,7 +82,7 @@ the API; ranks 1–3 follow its steps. Text in, text out (Ergo reads no images).
 - **Deterministic and batch-invariant.** A row's result is the same chain of operations whatever else is in the step,
   so decoding, verify rounds and cache reuse give the same bits for the same token.
 - **1M context.** Up to 1,048,576 tokens a request, the model's own limit; the caches of all requests come from one
-  KV pool (~1.26M tokens beside the weights: [Memory](#memory-and-the-kv-pool)), and requests are admitted by it.
+  KV pool (~1.60M tokens beside the weights: [Memory](#memory-and-the-kv-pool)), and requests are admitted by it.
 - **Agent-ready.** Ergo's own chat protocol (vLLM's renderer: messages straight to token ids, the same ids as the
   checkpoint's chat template), its reasoning and tool calls parsed by token id, strict thinking as the official servers
   apply it, prefix reuse across turns even when the client drops the last reply's
@@ -132,12 +130,14 @@ benchmarking mode). Ergo takes no images and has one reasoning effort: thinking 
 | Weights (EXL3, mul1 codebook · memory_free_gib 5) | download | a node's part | KV pool a node | KL from BF16 |
 | :--- | ---: | ---: | ---: | ---: |
 | 1.0: `HawkBearPig/Ergo-EXL3-3.08bpw` @ `dc4d327f` · 3.08 bpw | 435.1 GB | ~103 GiB | ~4.7 GiB ≈ 0.6M tokens | 0.0237¹ |
-| 1.1: `Plus-Ten/Ergo-EXL3-2.90bpw` @ `4485f26c` · 2.90 bpw | **410.4 GB** | **~97 GiB** | **~9.9 GiB ≈ 1.26M tokens** | ≈ 0.030² |
+| 1.1: `Plus-Ten/Ergo-EXL3-2.90bpw` @ `4485f26c` · 2.90 bpw | 410.4 GB | ~97 GiB | ~9.9 GiB ≈ 1.26M tokens | ≈ 0.030² |
+| 1.2: `Plus-Ten/Ergo-EXL3-2.79bpw` @ `bc6d1dfe` · 2.79 bpw | **395.6 GB** | **~95 GiB** | **12.55 GiB (`kv_pool_gib`) ≈ 1.60M tokens** | **0.0245**³ |
 <!-- /PACK -->
 
 Bits as stored: routed experts by layer — 3.08: up 2 / 3, down 3 / 4; 2.90: layers 1–21 up 2 / down 3,
-layers 22–63 up 3–4 / down 3 — attention, the shared expert and the first layer 5 (layers 0–6: 6), the head 6; the
-embedding F32, the router bf16, norms and gates F32 as Amazon stores them.
+layers 22–63 up 3–4 / down 3; 2.79: each expert its own width, 2 / 2.5 / 3 / 3.5 / 4 (2.748 on average, the widths a
+layer's budget gave it: `config.json` widths) — attention, the shared expert and the first layer 5 (layers 0–6: 6), the
+head 6; the embedding F32, the router bf16, norms and gates F32 as Amazon stores them.
 
 ¹ HawkBearPig's measurement over all tokens (answer tokens: 0.0113); Amazon's official MXFP4 checkpoint: 0.0250 in the
 same measurement.
@@ -146,25 +146,26 @@ token; on real function-calling sessions 0.0014). Its 23 changed matrices were q
 extra noise on top of the old: one bit less is about 4× a matrix's noise power, so the comparison of the two packs
 sees the old and the new noise, 1 + 4 parts, while the distance added from BF16 is 4 − 1 = 3 parts — 3/5 of 0.0110
 (the old and the new noise taken as independent).
+³ Measured on HawkBearPig's 154 evaluation rows (the 3.08 card's token ids, 197,781 scored tokens), where Amazon's
+official MXFP4 checkpoint measures 0.0250; over the final answers of 66 held-out Ergo conversations 0.0248. The
+pack's card has every kind.
 
-- The served pack is [`Plus-Ten/Ergo-EXL3-2.90bpw`](https://huggingface.co/Plus-Ten/Ergo-EXL3-2.90bpw) (`4485f26c`,
-  2.9017 bpw, 109 files, 410,370,248,968 bytes): HawkBearPig's
-  [`HawkBearPig/Ergo-EXL3-3.08bpw`](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw) (`dc4d327f`), an EXL3
-  quantization of Amazon's BF16 release ([`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16)), with
-  23 routed-expert matrices one bit narrower, quantized again from the BF16 release the way the 3.08 pack was (which
-  ones and how: the pack's card). Every other byte is the 3.08 pack's — the same layout, file names and tools. The
-  experts take 90.46 GiB a node instead of 96.21; the 5.75 GiB go to the KV pool, room for a 1M-token request. Every
-  linear is an EXL3 trellis, the embedding, router, norms and gates the original's bytes; the engine computes it
-  exactly as stored.
+- The served pack is [`Plus-Ten/Ergo-EXL3-2.79bpw`](https://huggingface.co/Plus-Ten/Ergo-EXL3-2.79bpw) (`bc6d1dfe`,
+  2.7946 bpw, 395.6 GB): Amazon's BF16 release ([`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16))
+  quantized again with HawkBearPig's method and tools (EXL3, mul1 codebook), each routed expert at its own width — 2 to
+  4 bits in half-bit steps (exllamav3's half-integer rates), 2.748 on average — under a byte budget a layer (which
+  widths and how: the pack's card). Every linear is an EXL3 trellis, the embedding, router, norms and gates the
+  original's bytes; the engine computes it exactly as stored, each expert at its own width. Earlier versions served
+  the 2.90 pack (HawkBearPig's 3.08 pack with 23 expert matrices one bit narrower) and the 3.08 pack (rows above).
 - The drafter is Amazon's [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) (`dd6ea892`,
   bf16, 6.48 GB), made 4-bit (NVFP4, run W4A16) by `tools/draft_q4.py`. Its precision changes only the drafts: the
   target verifies every one, so the output is the same either way.
 - **Each node holds only its own part** (`cluster.weights_on = "rank"`): `tools/split_tp4.py` cuts the pack once into
   four folders — each node's attention heads, experts, quarters and the drafter, with `rank.json` and `SHA256SUMS` —
   and each node keeps one at `paths.weights`, the same path on all four. Nothing crosses the cables while loading.
-  `./start.sh download` does not fetch this model (no node keeps the whole pack); the steps below do. Nodes that hold
-  1.0's 3.08 parts can make the 2.90 parts from them and the changed layer files only (`tools/split_tp4.py --variant`,
-  hard links; its header has the steps); `tools/merge_tp4.py` puts four parts back into the whole pack, byte for byte.
+  `./start.sh download` does not fetch this model (no node keeps the whole pack); the steps below do.
+  `tools/merge_tp4.py` puts the four parts back into the whole pack, byte for byte (`--offline`: from the parts and
+  the pack's SHA256SUMS alone).
 
 ### Each node's part
 
@@ -241,8 +242,10 @@ of the verified drafts the target kept.
 only the speed, not the numbers a prompt is read with.
 
 - The next turn reuses the cold prompt's cache (its first 10,873 / 10,974 tokens) and reads only the new ones.
-- A prompt is read in chunks (4,096 rows in 1.1); prompts that arrive together take turns, one chunk each (the one served longest ago first); requests that are decoding run a round between chunks,
-  so a running reply waits ~3–4 s while another prompt's chunk is read (`server.decode_chunk` reads it in pieces).
+- A prompt is read in chunks (4,096 rows in 1.1); prompts that arrive together are read fewest rows left first, one that
+  waited 8 chunks of others first (`server.prefill_shortest`, from 1.2; before, one chunk each in turn); requests that
+  are decoding run a round between chunks, so a running reply waits ~3–4 s while another prompt's chunk is read (a
+  smaller `server.decode_chunk` reads it in pieces).
 
 ### 8-bit prompt chunks
 
@@ -380,12 +383,15 @@ If a rank stops, all four go down and the start says where the logs are. Logs of
   147 MiB a node at most, reached at 32,896 tokens.
 - After the warm-up the pool takes what is left on the node with the least of it, less `memory_free_gib` (5 here), at
   most `kv_pool_gib`; every node takes the same. With the 2.90 pack and 4,096-row chunks it held 9.6–10.0 GiB a node
-  over three starts (≈ 1.23M tokens or more): a 1M-token request (4,171 chunks of 2 MiB with its rings) fits with at
-  least ~1.4 GiB to spare. One request is at most `server.context` tokens (1,048,576, the model's limit; less if the
+  over three starts (≈ 1.23M tokens or more), with the 2.79 pack 13.3–13.5 GiB uncapped (≈ 1.71M tokens; two loads
+  and a start, 2026-12-15) — served capped at `kv_pool_gib` 12.55 GiB ≈ 1.60M tokens: a 1M-token request (4,171
+  chunks of 2 MiB with its rings) fits with ~4.4 GiB to spare. One request is at most `server.context` tokens (1,048,576, the model's limit; less if the
   pool holds less); the pool is shared by the 4 slots.
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
-  running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
-  `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
+  running requests' reservations; otherwise it waits. A longer reply takes more as it goes; when the pool is full it
+  pauses, and when no running reply can go on the request placed last is preempted — its caches given back, read
+  again later from its prompt and reply so far, its stream going on with the same tokens (`server.pool_full`
+  `"preempt"`); only a reply running alone ends with `finish_reason: length`. A prompt no pool could hold gets a 400.
 - **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its
   end and every 8,192 prefill tokens, a slot keeps what cannot step back (the rows its sliding layers' and drafter's
   rings hold: 19 chunks at 3,000 tokens, 74 chunks = 147 MiB from 32,896 tokens) in the pool — 128 checkpoints all
@@ -414,9 +420,11 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `server.served_name` | `Amazon-FMR/Ergo` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most (the model's limit); reply tokens of a request that sends no `max_tokens` |
-| `server.memory_free_gib`, `server.kv_pool_gib` | `5`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
+| `server.memory_free_gib`, `server.kv_pool_gib` | `5`, `12.55` | Memory kept free on each node; a cap on the pool in GiB a node (12.55 ≈ 1.60M tokens; 0 = all the room) |
 | `server.chunk` | `4096` | Prompt rows a prefill step |
-| `server.decode_chunk` | `0` | Prompt rows read between two decode rounds while others decode (0 = a whole chunk: a running reply waits ~3–4 s) |
+| `server.decode_chunk`, `server.decode_rounds` | `4096`, `1` | While others decode: prompt rows a prefill call reads (4,096 = the chunk: a running reply waits ~3–4 s) and the decode rounds after each call |
+| `server.prefill_shortest` | `8` | Prompts that need several chunks: the fewest rows left first, one that waited 8 chunks of others first (0 = one chunk each in turn) |
+| `server.pool_full` | `"preempt"` | A reply that finds the pool full pauses, the request placed last is preempted and read again (`"end"`: the reply ends with `length`) |
 | `server.prefill_8bit` | `"int8"` | Prompt chunks' linears and routed experts with 8-bit operands: `"int8"`, `"fp8"`, or `"off"` (A16, as stored) — lossy, the prompt only ([8-bit prompt chunks](#8-bit-prompt-chunks)) |
 | `server.prefill_attn_fp8` | `true` | The 16 full layers' prompt attention with q and the softmax weights in FP8 (`false`: as the answer's tokens) |
 | `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
@@ -471,18 +479,19 @@ list across the plus engines (common 1–999, formats 1000s, blocks 2000s, draft
 | --- | --- |
 | 1, 76, 77, 79, 118–120, 131, 133, 708–710 | RDMA all-reduces and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture); the ring's large all-reduces as reduce-scatter + all-gather posts, rails by direction; a prompt lane's gather that only sequence-parallel ops read as a row exchange (each rank receives its own rows only) |
 | 4, 13, 61, 98, 114–115, 165, 670–671, 772–773, 900 | The common linears (the drafter's): prefill tiles, a lossless 12-bit copy of bf16 weights, small-step kernels, paired and grouped launches, kernel choices from the model's measured table |
-| 1300–1314, 4510–4511 | EXL3 linears (attention, the shared expert, the first layer, the head): PDL, K-split partials with their finish, register-deep groups, prefill tiles, paired launches and fused epilogues, mid-size verify kernels, a 1–64-row kernel that rotates the rows once and streams the weights ahead, a 128 × 128 prefill tile; in 8-bit prompt chunks the wqkv and shared-down operand rows written by the kernel that produces them and gathered as 8-bit rows |
-| 16, 19, 168, 230, 684, 803–805 | Block verification, sparse logits (each rank's top-64 of its vocabulary quarter), copy drafts, verify lengths by cost, by a stopping rule, by the drafts' confidences, by the tokens a sequence may still emit, jointly |
+| 1300–1304, 1307–1310, 1312–1314, 4510–4511 | EXL3 linears (attention, the shared expert, the first layer, the head): PDL, K-split partials with their finish, register-deep groups, prefill tiles, paired launches and fused epilogues, mid-size verify kernels, a 1–64-row kernel that rotates the rows once and streams the weights ahead, a 128 × 128 prefill tile; in 8-bit prompt chunks the wqkv and shared-down operand rows written by the kernel that produces them and gathered as 8-bit rows |
+| 16, 19, 168, 684, 803–805, 809 | Block verification, sparse logits (each rank's top-64 of its vocabulary quarter), copy drafts, verify lengths by a stopping rule (greedy sequences too: 809), by the drafts' confidences, by the tokens a sequence may still emit, jointly |
 | 807 | Strict thinking (the official servers' rule) |
 | 808 | Tool calls under a grammar (xgrammar, as vLLM): required / named by the tool's JSON schema; auto: each call the model opens — a declared name and a JSON object (vLLM's Ergo default `--tool-strict-level function`); drafts verified under a mask a row |
 | 125, 146 | The KV pool, prefix checkpoints |
 | 75, 201, 260–261, 350, 380, 383, 530–531, 672–673, 4501 | Step CUDA graphs (cut in parts, more of them cached; a fixed serving set of the steps of up to 9 rows, captured before the pool is sized), prefill in lanes with sequence-parallel boundaries, a paced L2 prefetch under the collectives, decode PDL, up to 128 rows a decode step, the frame's side chains and lane all-reduces |
 | 702, 757 | The embedding by vocabulary quarters; the MoE router on a side stream beside the shared expert |
 | 751, 3108–3110 | DSpark drafting: one CUDA graph a call, PDL, context rows as one pinned copy, drafts agreed across the ranks |
-| 2900, 2902, 2905, 2910–2912 | Attention: decode launch order and prefetch, page lookups a tile, the decode row tile by a sequence's rows (a 9-row verify reads its keys once), the prefill core's two warp groups taking turns on the tensor cores (one turn a key tile) and its exact shortcuts |
+| 2900, 2902, 2910–2912 | Attention: decode launch order and prefetch, page lookups a tile, the decode row tile by a sequence's rows (a 9-row verify reads its keys once), the prefill core's two warp groups taking turns on the tensor cores (one turn a key tile) and its exact shortcuts |
 | 2950, 4500, 4502 | The routed experts' prefill: the decoded weight tile as the MMA's A operand, the up's input rotation in shared memory; up and down in four expert ranges, each range's all-gather under the next range's up; the combine lane by lane, each lane's output sent right after it |
 
-Off by default: 133, 230, 684, 708, 772, 773 — not faster where they were measured, or not used with `decode.gate`.
+Off by default: 133, 684, 708, 772, 773 — not faster where they were measured, or not used with `decode.gate` (809
+acts only with 684 on).
 
 ## Layout
 
@@ -520,7 +529,7 @@ Off by default: 133, 230, 684, 708, 772, 773 — not faster where they were meas
 ## Credits
 
 Ergo and its checkpoints are Amazon's (Amazon Frontier Model Research), the DSpark drafter included; the 3.08 bpw
-EXL3 quantization, its tools and its measurements are HawkBearPig's, and the served 2.90 bpw pack is built on them (the
+EXL3 quantization, its tools and its measurements are HawkBearPig's, and the served 2.79 bpw pack is made with them (the
 format is [ExLlamaV3](https://github.com/turboderp-org/exllamav3)'s). The chat
 template (`server/proto/chat_template.jinja`) is copied unchanged from the checkpoint; the prompt encoder and the reply
 parser (`server/chat_model.py`) are written after vLLM's Ergo renderer and parser. The model's math is written from

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""test_strict.py — P807 strict_think and P019 sparse_logits at world 4 on one GPU, synthetic logits (no weights):
+"""test_strict.py — core/spec's rounds (Spec::first / round with a stand-in target), P807 strict_think and P019
+sparse_logits at world 4 on one GPU, synthetic logits (no weights; the vocabulary, the world and the special ids — 8 / 9
+as Ergo's <ctrl1> / <ctrl2> — are the test's own, so any engine's export builds and runs it; tools/common_check.sh runs
+it when core/spec.*, core/strict.h or kernels/sample change; the host half of P807 is tests/test_strict.cpp):
   python3 engine/tests/test_strict.py [--build] [--no-time]
   1. strict_rows: masked rows == a torch reference (−inf at Ergo's special ids, close too in mode 2), rows of mode 0
      bitwise untouched; the four vocabulary quarters (off, Vb) one by one == the full rows

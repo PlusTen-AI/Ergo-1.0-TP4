@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """test_dsk.py — Ergo's drafter (model/draft.h on the common core/drafter.h, kernels/dsk) on one GPU: the real 4-bit
-drafter (/models/Ergo-dspark-q4, tools/draft_q4.py), synthetic target pieces (a random bf16 embedding table, a random
+drafter (the rank folder's draft/, tools/draft_q4.py), synthetic target pieces (a random bf16 embedding table, a random
 NVFP4 head) and synthetic taps (the draft's math does not care where they come from).
-  python3 engine/tests/test_dsk.py [--build] [--q4 /models/Ergo-dspark-q4] [--bf16 /models/Ergo-dspark] [--no-time]
+  python3 engine/tests/test_dsk.py [--build] [--q4 /models/<ckpt>/draft] [--bf16 /models/Ergo-dspark] [--no-time]
+(the bf16 drafter is not on the nodes; --real's whole pack neither: python3 tools/merge_tp4.py <rank dirs…> <out dir>)
   0. tools/draft_q4.py's quantization == kernels/linear lin_make_nvfp4's (markov_w2: the device bytes)
   1. gate: 4 sequences (contexts 1500 / 1100 / 700 / 1300), greedy drafts of the engine (world 1) vs
      tools/ref/dspark_ergo_ref.py on the same 4-bit weights, teacher-forced on the engine's drafts: the final-norm rows,
@@ -33,14 +34,18 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--build", action="store_true")
-ap.add_argument("--q4", default="/models/Ergo-dspark-q4")
-ap.add_argument("--bf16", default="/models/Ergo-dspark")
+ap.add_argument("--q4", default=os.path.join("/models", ext.nm.CKPT, "draft"),
+                help="the 4-bit drafter (default: the rank folder's draft/, tools/split_tp4.py --add-draft)")
+ap.add_argument("--bf16", default="/models/Ergo-dspark",
+                help="the official bf16 drafter Amazon-FMR/Ergo-dspark@dd6ea892 (not on the nodes: download it first)")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--gate-only", action="store_true")  # 0. and 1. only
 ap.add_argument("--real", default="", help="a dir of tools/ref/ergo_ref.py --taps --head-out outputs: the drafters on "
                 "the target's real features (5.)")
 ap.add_argument("--names", default="code,reason,tools")
-ap.add_argument("--top", default="/models/Ergo-EXL3-3.08bpw/top.safetensors")
+ap.add_argument("--top", default="/models/Ergo-EXL3-2.90bpw/top.safetensors",
+                help="--real: the whole pack's top.safetensors (not on the nodes: tools/merge_tp4.py rebuilds the 2.90 "
+                     "pack from the rank folders)")
 ap.add_argument("--spec", action="store_true", help="6. only: core/spec rounds with temperature-only drafts at top_p "
                 "0.99 — drafts verified, the first token's distribution = the target's truncated one")
 a = ap.parse_args()

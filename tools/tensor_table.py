@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tensor_table.py — loader tensor table (TSV) for Ergo: the HBP EXL3 pack (HawkBearPig/Ergo-EXL3-3.08bpw, layout
-"ergoq-1") whole, or one rank's part of it (a folder tools/split_tp4.py wrote: rank.json beside the files). Stdlib only.
+"ergoq-1": one routed width a layer side) or the ergoq-2 pack (one width an expert, half-integer K among them: bits_of)
+whole, or one rank's part of it (a folder tools/split_tp4.py wrote: rank.json beside the files). Stdlib only.
   python3 tools/tensor_table.py <checkpoint dir> <out.tsv> [--world W]   (W ranks, default 4: server/model.py WORLDS)
 
 Reads every *.safetensors header in the directory and writes one row per tensor, sorted by (file, offset):
@@ -276,14 +277,20 @@ def expect(name):
 
 
 def bits_of(r):
-    """the trellis's bits the config's widths give it"""
+    """the trellis's bits the config's widths give it: widths.head, dense[L], and a routed expert's
+    expert_up / expert_down[L] — one number a layer (the HBP packs, "ergoq-1") or a list of one width an expert (the
+    "ergoq-2" pack: each up / down at K 2 / 2.5 / 3 / 3.5 / 4, half-integer K as 2.5 / 3.5 = 40 / 56 int16 a tile)"""
     c = cfg()
     w = c["W"]
     if r["block"] == "head":
         return w["head"]
     L = int(r["layer"])
     if r["block"] == "expert":
-        return w["expert_up" if ".up_proj." in r["part"] else "expert_down"][L]
+        x = w["expert_up" if ".up_proj." in r["part"] else "expert_down"][L]
+        if isinstance(x, list):
+            m = re.match(r"feed_forward\.(?:up|down)_proj\.(\d+)\.", r["part"])
+            x = x[int(m.group(1))]
+        return x
     return w["dense"][L]
 
 

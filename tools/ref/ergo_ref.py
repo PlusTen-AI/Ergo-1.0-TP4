@@ -193,11 +193,31 @@ EXT = None
 POOL = ThreadPoolExecutor(8)  # expert reads (pread releases the GIL)
 
 
+HALF_EXT = {}  # half-integer K: whether the image's exllamav3 reconstruct takes it (b1adc573 bits_from_K: float K)
+
+
 def decode_wp(trellis):
-    """exllamav3's reconstruct kernel: trellis → W' fp16 [in, out] (mul1 codebook, the rotated basis)"""
+    """exllamav3's reconstruct kernel: trellis → W' fp16 [in, out] (mul1 codebook, the rotated basis). Half-integer K
+    (the ergoq-2 pack's 2.5 / 3.5 experts): the same kernel when the image's exllamav3 has the half-integer rates
+    (quant/bits_k.cuh, float K), else exl3_ref.wprime (bit-exact; check_decoders compares the two where both exist)"""
     kt, nt, w16 = trellis.shape
+    K = X.tile_k(w16)
     w = torch.empty(kt * 16, nt * 16, dtype=F16, device=trellis.device)
-    EXT.reconstruct(w, trellis.contiguous(), X.tile_k(w16), False, True)
+    if K != int(K):
+        if HALF_EXT.get("ok") is None:
+            try:
+                EXT.reconstruct(w, trellis.contiguous(), K, False, True)
+                HALF_EXT["ok"] = True
+                return w
+            except (RuntimeError, TypeError) as ex:
+                HALF_EXT["ok"] = False
+                log(f"[exl3] exllamav3 reconstruct has no half-integer K ({type(ex).__name__}): exl3_ref.wprime decodes "
+                    f"the K {K} trellises")
+        if not HALF_EXT["ok"]:
+            if str(trellis.device) not in HALF_EXT:
+                HALF_EXT[str(trellis.device)] = X.mul1_lut(trellis.device)
+            return X.wprime(trellis, HALF_EXT[str(trellis.device)])
+    EXT.reconstruct(w, trellis.contiguous(), K, False, True)
     return w
 
 
@@ -575,8 +595,7 @@ def pos_sel(T):
 def check_decoders(pk):
     """exllamav3's reconstruct against exl3_ref.wprime (mul1 LUT), bit for bit, one tensor of every width"""
     lut = X.mul1_lut(DEV)
-    names = ["layers.0.attention.wqkv", "layers.20.attention.wo", "layers.1.feed_forward.up_proj.0",
-             "layers.9.feed_forward.up_proj.3", "layers.35.feed_forward.down_proj.7"]
+    names = X.width_names(json.load(open(os.path.join(pk.d, "config.json"))))  # one of every width the pack has
     bad = 0
     for n_ in names:
         q = pk.quad(n_)

@@ -1,7 +1,9 @@
-// p2911_attn_pf_pvqk.cuh — P2911 attn_pf_pvqk: the prefill-kind attention core (attn.cu core_k<8, 64, KF, true, …>) as
-// P2905's two groups of 4 warps, one turn a tile each: a group's turn u is its P·V of tile u − 1 then its QK of tile u
-// (128 MMAs), so its softmax of tile u runs under the other group's whole turn (P2905: under a 64-MMA half, the tensor
-// cores waiting on the softmax at every second turn). Included by attn.cu inside its anonymous namespace after P2905.
+// p2911_attn_pf_pvqk.cuh — P2911 attn_pf_pvqk: the prefill-kind attention core (the GQA library's
+// core_k<ErgoGqa, 8, 64, KF, true, …>, kernels/gqa/core.cuh) as two groups of 4 warps (Inkling's P2905 groups; Ergo's
+// own P2905 removed 12-14), one turn a tile each: a group's turn u
+// is its P·V of tile u − 1 then its QK of tile u (128 MMAs), so its softmax of tile u runs under the other group's whole
+// turn (P2905: under a 64-MMA half, the tensor cores waiting on the softmax at every second turn). Included by attn.cu
+// inside its anonymous namespace after launch_core (CoreArgs, the constants, helpers).
 //
 // Bitwise contract — every output element is the base's: the same item (row tile of 128 (token, head) rows, KV head),
 // the same 64-key tiles ta … tb with the same zero-filled keys, each warp's 16 rows with the same q fragments, the same
@@ -17,8 +19,11 @@
 
 namespace p2911 {
 
-using p2905::bar_arrive;
-using p2905::bar_sync;
+// named barriers (ids 1 … 3 here; 0 is __syncthreads)
+__device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void bar_arrive(int id, int n) {
+  asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
+}
 
 constexpr int NW = 8, TN = 64, NT = TN / 8, KT = TN / 16, RT = NW * 16;
 constexpr int kTile = TN * 256;  // a tile's bf16 K (or V): 64 rows of 16 swizzled 16-B chunks

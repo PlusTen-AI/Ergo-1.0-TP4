@@ -44,8 +44,8 @@ struct Layer {
   const float* attn_norm = nullptr;  // attention_norm (layer 0's: the embedding's next norm)
   const float* ffn_norm = nullptr;
   GateArgs ag, fg;           // the two gates: post norm, bg / rg, next norm (attention: ffn_norm; FFN: the next
-                             // layer's attention_norm or the final norm); fg.w_sh null (the combine applies the shared
-                             // output norm on the quarter)
+                             // layer's attention_norm or the final norm); the combine applies the shared output norm
+                             // on the quarter
 };
 
 // Device memory of the loader (freed by the owner: the engine at close, the gate binding at its end)

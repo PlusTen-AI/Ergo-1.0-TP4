@@ -1,10 +1,15 @@
-"""split_check.py — tools/split_tp4.py's rank folders against the whole pack, decoded (CPU, torch; in the image):
+"""split_check.py — tools/split_tp4.py's rank folders against the whole pack, decoded (CPU, torch; in the image), rules
+"ergo-split 2" (the quarter split: tools/tensor_table.py's docstring, written out here on their own so the check does not
+reuse the cut it checks):
   python3 engine/tests/split_check.py <pack> <rank0 dir> … <rank W-1 dir> [--layer 1] [--exl3 <exl3_ref.py>]
-For one MoE layer — wqkv's q / k / v ranges, wo's rows, shared up's columns / down's rows, one expert a rank — and the
-head's columns: the EXL3 W' (exl3_ref.wprime, mul1 codebook) of each rank's slice == the same slice of the whole tensor's
-W', bit for bit, with suh / svh the matching slices and mul1 the same. Also: each rank holds exactly its experts
-[64r, 64r + 64) in every layer file it has, expert_output_norm.scale its 64 rows, replicated tensors equal, the
-embedding's rank rows (bf16 or F32) == the pack's F32 rows exactly. Exit 0 = all equal."""
+<pack>: the whole pack (not on the nodes — tools/merge_tp4.py rebuilds it from the rank folders, or the pack as
+downloaded before the split). For one MoE layer — wqkv's q / k / v ranges, wo's rows, the shared expert's up and down
+output columns, one expert's up / down output columns a rank (expert 7 + 64r: four different experts) — and the head's
+columns: the EXL3 W' (exl3_ref.wprime, mul1 codebook) of each rank's slice == the same slice of the whole tensor's W', bit
+for bit, with suh / svh the matching slices and mul1 the same. For every expert of the layer: each rank holds its quarter
+(suh whole, svh its output quarter, mul1, the trellis's output tiles — bytes); expert_output_norm.scale its columns
+[H/W·r, +H/W); replicated tensors equal; rank.json rules "ergo-split 2"; the embedding's rank rows (bf16 or F32) == the
+pack's F32 rows exactly. Exit 0 = all equal."""
 import json
 import os
 import re
@@ -70,10 +75,13 @@ def main():
     cfg = json.load(open(os.path.join(pack, "config.json")))
     E, Q = cfg["num_experts"], cfg["num_attention_heads"] * cfg["head_dim"]
     KV = cfg["num_key_value_heads"] * cfg["head_dim"]
+    H, I = cfg["hidden_size"], cfg["moe_intermediate_size"]
     for r in range(W):
         rj = json.load(open(os.path.join(rd[r], "rank.json"))) if os.path.exists(os.path.join(rd[r], "rank.json")) else {}
         if rj and (rj["rank"], rj["world"]) != (r, W):
             bad.append(f"rank{r}: rank.json says rank {rj['rank']} of {rj['world']}")
+        if rj and rj.get("rules") != "ergo-split 2":
+            bad.append(f"rank{r}: rank.json rules {rj.get('rules')!r}, this check is for 'ergo-split 2'")
     f = f"layer-{layer:03d}.safetensors"
     P = f"layers.{layer}."
 
@@ -106,25 +114,41 @@ def main():
     S = cfg["shared_intermediate_size"]
     s = lin(P + "feed_forward.shared_up_proj", cols=lambda r: slice(r * S // W, (r + 1) * S // W))
     out.append(f"shared up {s} cols {S // W}")
-    s = lin(P + "feed_forward.shared_down_proj", rows=lambda r: slice(r * S // W, (r + 1) * S // W))
-    out.append(f"shared down {s} rows {S // W}")
-    for r in range(W):  # one expert a rank: whole; the rank's experts exactly its own
-        e = r * E // W + 7
-        for pj in ("up_proj", "down_proj"):
-            key = f"{P}feed_forward.{pj}.{e}"
-            same(f"{key} r{r} W'", wp(rd[r], key + ".trellis"), wp(pack, key + ".trellis"))
-            for x in (".suh", ".svh", ".mul1"):
-                same(f"{key}{x} r{r}", load(rd[r], f, key + x), load(pack, f, key + x))
+    s = lin(P + "feed_forward.shared_down_proj", cols=lambda r: slice(r * H // W, (r + 1) * H // W))
+    out.append(f"shared down {s} cols {H // W} (full input)")
+    # routed experts: every rank a quarter of EVERY expert by output features — up cols [I/W·r, +I/W), down cols
+    # [H/W·r, +H/W) over the full input; decoded for one expert a rank (a different one each)
+    for r in range(W):
+        e = (r * E // W + 7) % E
+        lin(f"{P}feed_forward.up_proj.{e}", cols=lambda q: slice(q * I // W, (q + 1) * I // W))
+        lin(f"{P}feed_forward.down_proj.{e}", cols=lambda q: slice(q * H // W, (q + 1) * H // W))
+    # every expert's quarter, bytes: the trellis's output tiles [in/16, out/16, 16·bits] d1, svh its quarter, suh / mul1
+    # whole; each rank exactly the layer's experts, all of them
+    names_f = hdr(os.path.join(pack, f))[0]
+    want = {int(m.group(1)) for k in names_f for m in [re.search(r"\.(?:up|down)_proj\.(\d+)\.trellis$", k)] if m}
+    for r in range(W):
         have = {int(m.group(1)) for k in hdr(os.path.join(rd[r], f))[0]
                 for m in [re.search(r"\.(?:up|down)_proj\.(\d+)\.trellis$", k)] if m}
-        if have != set(range(r * E // W, (r + 1) * E // W)):
-            bad.append(f"rank{r}: experts {min(have)} … {max(have)} ({len(have)})")
+        if have != want:
+            bad.append(f"rank{r}: experts {len(have)} of the layer's {len(want)}")
+    for e in sorted(want):
+        for pj, n_out in (("up_proj", I), ("down_proj", H)):
+            key = f"{P}feed_forward.{pj}.{e}"
+            ft, fs, fv, fm = (load(pack, f, key + x) for x in (".trellis", ".suh", ".svh", ".mul1"))
+            nt = n_out // 16 // W
+            for r in range(W):
+                same(f"{key}.trellis r{r} tiles", load(rd[r], f, key + ".trellis"), ft[:, r * nt:(r + 1) * nt])
+                same(f"{key}.suh r{r}", load(rd[r], f, key + ".suh"), fs)
+                same(f"{key}.svh r{r}", load(rd[r], f, key + ".svh"), fv[r * n_out // W:(r + 1) * n_out // W])
+                same(f"{key}.mul1 r{r}", load(rd[r], f, key + ".mul1"), fm)
+    for r in range(W):
         same(f"expert_output_norm r{r}", load(rd[r], f, P + "feed_forward.expert_output_norm.scale"),
-             load(pack, f, P + "feed_forward.expert_output_norm.scale")[r * E // W:(r + 1) * E // W])
+             load(pack, f, P + "feed_forward.expert_output_norm.scale")[:, r * H // W:(r + 1) * H // W])
         for k in ("feed_forward.gate_kernel", "feed_forward.router_bias", "attention.q_norm.weight",
                   "post_ffn_residual.scale", "feed_forward.shared_expert_output_norm.scale"):
             same(f"{k} r{r}", load(rd[r], f, P + k), load(pack, f, P + k))
-    out.append(f"experts {E // W} a rank (one each decoded), their norm rows, replicated tensors")
+    out.append(f"experts: all {len(want)} a rank by output quarter (4 decoded, every one by bytes), the norm's columns, "
+               f"replicated tensors")
     # the head: output columns [V/W · r, …), decoded 32 k-tile rows at a time
     V = cfg["vocab_size"]
     kt = hdr(os.path.join(pack, "top.safetensors"))[0]["output.trellis"]["shape"][0]
@@ -146,8 +170,9 @@ def main():
         dts.add(t["dtype"])
         n = t["shape"][0]
         for a in range(0, n, 8192):
-            part = load(rd[r], "top.safetensors", "tok_embeddings.weight", a, a + 8192)
-            whole = load(pack, "top.safetensors", "tok_embeddings.weight", r * n + a, r * n + a + 8192)
+            b = min(a + 8192, n)
+            part = load(rd[r], "top.safetensors", "tok_embeddings.weight", a, b)
+            whole = load(pack, "top.safetensors", "tok_embeddings.weight", r * n + a, r * n + b)
             same(f"embedding r{r} rows {a}", part.float(), whole)
     out.append(f"embedding {'/'.join(sorted(dts))} rows {V // W} == the F32")
     print(f"[split_check] layer {layer} + head + embedding, W {W}: " + " · ".join(out))

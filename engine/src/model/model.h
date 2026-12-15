@@ -199,7 +199,7 @@ class Engine {
   float gate_ = 0.f;
   std::vector<float> rcost_;           // P805: spec_round_cost's table [B][rmax + 1]
   int rcost_rmax_ = 0;
-  dsk::Switches sw() const;            // P751 / P3108 / P3110 / P3109 / P684
+  dsk::Switches sw() const;            // P751 / P3108 / P3110 / P3109 / P684 / P809
   std::vector<int> spec_lengths(const std::vector<SpecSeq*>& seqs) const;
 
   void load();

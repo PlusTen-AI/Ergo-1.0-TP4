@@ -9,7 +9,7 @@
 //             residual entering them), each rounded to bf16, concatenated: taps [M][5 · 8192] (row stride 40960)
 //   target    Hooks::embed — bf16 of the target's embedding rows (its F32 / bf16 vocabulary-split table + the gather);
 //             Hooks::head — this rank's vocabulary quarter of the head's logits (fp32 [M][65536]): the target's EXL3
-//             6-bit head (P801 off) or a 4-bit copy (P801)
+//             6-bit head itself (model.cc hk.head; no draft copy)
 //   drafts    greedy for T 0; else drawn at the sequence's temperature only (vLLM DSpark's Gumbel draws — no top-k /
 //             top-p on the drafts), q rows kept: the accept (P016 block verification) is exact for that q
 //   TP4       q 16 / kv 2 heads, inter 4096, fc 2048 output rows a rank (+ a row gather), markov_w2 / head vocabulary

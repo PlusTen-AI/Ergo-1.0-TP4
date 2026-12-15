@@ -193,7 +193,7 @@ void l_comb(const Layer& l, MoeScratch* sc, const float* ss, const bf16* sd, con
 }
 
 void l_ffn_out(const Layer& l, const bf16* m, float* h, bf16* x, bf16* tap, long ldt, int M, bool pf, cudaStream_t s) {
-  ffn_gate(m, kHidden, l.fg, h, kHidden, x, kHidden, tap, ldt, M, !pf, s);  // (fg.w_sh null: the dense form, m as is)
+  ffn_gate(m, kHidden, l.fg, h, kHidden, x, kHidden, tap, ldt, M, !pf, s);  // (m as is: the combine's gathered rows)
 }
 
 // ---- P4510 / P4511 (layer.h) ----------------------------------------------------------------------------------------

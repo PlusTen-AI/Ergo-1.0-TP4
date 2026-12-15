@@ -13,7 +13,10 @@ writes <out root>/rank<r>/ for each rank r:
                                            (one pass over it first; else F32), lossless either way
   config.json, generation_config.json, tokenizer*, chat_template.jinja, LICENSE.md, README.md   copied
   rank.json     rank, world, source (repo@commit + the pack's SHA256SUMS digest), rules (this version), embedding
-                (bf16 | f32), experts [0, 256) (every expert's quarter), files {name: [bytes, sha256]}
+                (bf16 | f32), experts [0, 256) (every expert's quarter), files {name: [bytes, sha256]},
+                source_metadata {source file: its header's __metadata__ as stored (null: none)} — the rank files'
+                __metadata__ is the source's with the split's keys (world, rules, source, rank) over it, so a source key
+                of the same name (e.g. the pack's own "source") lives only here; tools/merge_tp4.py puts it back
   SHA256SUMS    every file (rank.json too): sha256sum -c on the node
 Streams tensor by tensor in pieces of ≤ 64 MiB (never a whole file in memory; a tensor's many small extents — a
 quarter of each trellis row — from one read of their span), one job a source file (--jobs at once),
@@ -27,6 +30,11 @@ sha256'd (and checked against the drafter's own SHA256SUMS when it has one), lis
 (+ "draft": the folder it came from) and SHA256SUMS rewritten. Runs again harmlessly (a link to the same file is kept).
 Stdlib only, no tensor_table.py needed (e.g. python3 - --add-draft … < tools/split_tp4.py on each node).
 
+  python3 tools/split_tp4.py --source-metadata <pack dir | a rank.json that has it> <rank dir> [<rank dir> …]
+adds rank.json "source_metadata" to rank folders split before it was written (nothing else changes; SHA256SUMS
+rewritten): from the whole pack's headers, or copied from another rank folder's rank.json of the same split (the same
+source_sha256sums; e.g. rank 0's, on a node without the pack). Stdlib only.
+
   python3 tools/split_tp4.py --variant <parent rank dir> <stage dir> <out rank dir> --source <name>
 a rank folder of a variant pack (some layer files quantized again, every other file the parent pack's bytes, e.g. the
 2.90 pack = the 3.08 pack + 23 expert matrices one bit narrower) without splitting the whole pack again: <stage> holds
@@ -34,7 +42,8 @@ this rank's part of the changed files (a --files run of the variant pack, its ra
 its SHA256SUMS. Those files are hard-linked into <out> (each changed layer file's tensor names and shapes checked
 against the parent's: only trellis widths may differ), every other file hard-linked from <parent>; rank.json = the
 parent's with source <name>, source_sha256sums (the variant's SHA256SUMS digest), variant_of (the parent's source) and
-the files; SHA256SUMS written; the parent's drafter (rank.json "draft") added again as --add-draft does. Stdlib only.
+the files (source_metadata without the changed files); SHA256SUMS written; the parent's drafter (rank.json "draft")
+added again as --add-draft does. Stdlib only.
 """
 import hashlib
 import json
@@ -49,7 +58,7 @@ from multiprocessing import Pool
 tt = None  # tools/tensor_table.py (imported by main for a split)
 
 RULES = "ergo-split 2"  # the cut (tools/tensor_table.py's TP rules); a change of them is a new version
-SOURCE = "Plus-Ten/Ergo-EXL3-2.90bpw@4485f26c"  # the served pack (serve.model.toml [paths]); --source for another
+SOURCE = "Plus-Ten/Ergo-EXL3-2.79bpw@bc6d1dfe"  # the served pack (serve.model.toml [paths]); --source for another
 SMALL = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json",
          "chat_template.jinja", "LICENSE.md", "README.md")
 PIECE = 64 << 20  # bytes read at once
@@ -174,17 +183,22 @@ def write(src, items, dst, meta):
 
 
 def job(a):
-    """one source file → each rank's file; → (file, {rank: (bytes, sha256)}, source bytes)"""
+    """one source file → each rank's file; → (file, {rank: (bytes, sha256)}, source bytes, source __metadata__ | None)"""
     pack, out, f, ranks, W, rows, bf16, meta = a
     path = os.path.join(pack, f)
-    with open(path, "rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        src_meta = json.loads(fh.read(n)).get("__metadata__", {})
+    src_meta = source_meta(path)
     res = {}
     for r in ranks:
-        m = dict(src_meta, **meta, rank=str(r))
+        m = dict(src_meta or {}, **meta, rank=str(r))
         res[r] = write(path, plan(rows, f, r, W, bf16), os.path.join(out, f"rank{r}", f), m)
-    return f, res, os.path.getsize(path)
+    return f, res, os.path.getsize(path), src_meta
+
+
+def source_meta(path):
+    """a safetensors file's __metadata__ as stored (key order kept), None when it has none"""
+    with open(path, "rb") as fh:
+        n = struct.unpack("<Q", fh.read(8))[0]
+        return json.loads(fh.read(n)).get("__metadata__")
 
 
 def sha_file(p):
@@ -244,6 +258,35 @@ def add_draft(src, dirs):
               f"SHA256SUMS {len(rj['files']) + 1} files", flush=True)
 
 
+def add_source_meta(src, dirs):
+    """--source-metadata: rank.json "source_metadata" from the whole pack's headers or another rank.json of the split"""
+    if os.path.isdir(src):
+        sums = os.path.join(src, "SHA256SUMS")
+        digest = sha_file(sums) if os.path.exists(sums) else ""
+        sm = {f: source_meta(os.path.join(src, f)) for f in sorted(os.listdir(src)) if f.endswith(".safetensors")}
+        if os.path.exists(os.path.join(src, "rank.json")):
+            raise SystemExit(f"{src} is a rank folder, not the whole pack")
+    else:
+        j = json.load(open(src))
+        if "source_metadata" not in j:
+            raise SystemExit(f"{src}: no source_metadata")
+        digest, sm = j["source_sha256sums"], j["source_metadata"]
+    for d in dirs:
+        rj = json.load(open(os.path.join(d, "rank.json")))
+        if rj["source_sha256sums"] != digest:
+            raise SystemExit(f"{d}: rank.json source_sha256sums {rj['source_sha256sums']} ≠ {src}'s {digest}")
+        want = {f for f in rj["files"] if "/" not in f and f.endswith(".safetensors")}
+        if want != set(sm):
+            raise SystemExit(f"{d}: its *.safetensors ≠ {src}'s ({sorted(want ^ set(sm))[:3]} …)")
+        if rj.get("source_metadata") == sm:
+            print(f"[split] {d}: source_metadata there already ({len(sm)} files)", flush=True)
+            continue
+        rj["source_metadata"] = sm
+        write_sums(d, rj)
+        print(f"[split] {d}: rank.json {rj['rank']} of {rj['world']} · source_metadata of {len(sm)} files · "
+              f"SHA256SUMS {len(rj['files']) + 1} files", flush=True)
+
+
 def st_header(p):
     with open(p, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
@@ -282,6 +325,8 @@ def variant(parent, stage, out, source):
             raise SystemExit(f"{dst} exists and is not {src}")
         files[f] = [os.path.getsize(dst), sha_file(dst)] if f in staged else [n, h]
     new = {k: v for k, v in rj.items() if k != "draft"}
+    if "source_metadata" in new:  # the changed files' own __metadata__ is not the parent's (merge_tp4: from their headers)
+        new["source_metadata"] = {k: v for k, v in new["source_metadata"].items() if k not in staged}
     new.update(source=source, source_sha256sums=sha_file(sums), variant_of=rj["source"], files=dict(sorted(files.items())))
     write_sums(out, new)
     print(f"[split] {out}: rank {new['rank']} of {new['world']} · {len(staged)} files of {stage} (changed: "
@@ -298,6 +343,10 @@ def main():
         if len(args) < 3:
             raise SystemExit(__doc__)
         return add_draft(args[1], args[2:])
+    if args and args[0] == "--source-metadata":
+        if len(args) < 3:
+            raise SystemExit(__doc__)
+        return add_source_meta(args[1], args[2:])
     if args and args[0] == "--variant":
         if len(args) != 6 or args[4] != "--source":
             raise SystemExit(__doc__)
@@ -335,11 +384,13 @@ def main():
     for r in ranks:
         os.makedirs(os.path.join(out, f"rank{r}"), exist_ok=True)
     done = {r: {} for r in ranks}
+    smeta = {}
     t0, nsrc = time.time(), 0
     with Pool(int(opt["--jobs"])) as pool:
         by = {f: [x for x in rows if x["file"] == f] for f in files}  # (each job gets its file's rows only)
-        for f, res, sb in pool.imap_unordered(job, [(pack, out, f, ranks, W, by[f], bf16, meta) for f in files]):
+        for f, res, sb, sm in pool.imap_unordered(job, [(pack, out, f, ranks, W, by[f], bf16, meta) for f in files]):
             nsrc += sb
+            smeta[f] = sm
             for r, v in res.items():
                 done[r][f] = v
             print(f"[split] {f} · {sb / 2**30:.1f} GiB → " + " · ".join(f"r{r} {v[0] / 2**30:.2f}" for r, v in sorted(res.items())),
@@ -360,7 +411,8 @@ def main():
                 done[r][s] = (os.path.getsize(os.path.join(d, s)), sha_file(os.path.join(d, s)))
         rj = {"rank": r, "world": W, "source": opt["--source"], "source_sha256sums": src_digest, "rules": RULES,
               "embedding": "bf16" if bf16 else "f32", "experts": [0, E],
-              "files": {k: list(v) for k, v in sorted(done[r].items())}}
+              "files": {k: list(v) for k, v in sorted(done[r].items())},
+              "source_metadata": dict(sorted(smeta.items()))}
         write_sums(d, rj)
         tot = sum(v[0] for v in done[r].values())
         print(f"[split] rank{r}: {len(done[r]) + 2} files · {tot / 2**30:.2f} GiB · a quarter of experts 0 … {E - 1} · "
