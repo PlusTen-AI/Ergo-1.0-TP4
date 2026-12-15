@@ -29,6 +29,9 @@
 //   combine  CTA = (row, 1024 columns): v_k = bf16(yq · r_k · enorm), R = bf16(fmaf chain), out = bf16(R + S)
 // P2950 (prefill kind, default on): rot + up and down as k_pf2 (p2950_pf.cuh) — the same chains and epilogues, the
 // rotation on the staged y rows, 8-row MMA groups.
+// Mixed widths (moe.h): each kernel family is a __global__ preamble (the item, PDL) + a templated body on K2; the
+// one-width kernel runs the body at the layer's K2, its _mix form switches per CTA on the item's expert (eu / ed) —
+// with_k2 — and runs the same body at that expert's K2 (static shared memory declared once, in the preamble).
 // Launches are programmatic dependents (PDL): each waits (griddepcontrol.wait) before it reads its predecessor's output;
 // up / down read their item and request their first weight groups before the wait (the plan finished at least two
 // launches back). Launch order and loads only: no value depends on them.
@@ -66,6 +69,17 @@ constexpr int kRI = kHalf / 256; // 16 router steps of 8 values a lane (one half
 static_assert(kMoeXq == 8192 && kMoeXg == 32768 && IQ == 1024, "xg indexing below: k >> 10, << 13");
 
 int g_router_warps = 4;  // router CTA = 4 experts × a half (s2: = 8 at M 1, 2–3 % faster at M 8–36; same bits)
+
+// the mixed kernels' width switch: f(std::integral_constant<int, K2>) at the CTA's expert's k2 (moe_load checked it is
+// 4 … 8; CTA-uniform, no divergence)
+template <class F>
+__device__ __forceinline__ void with_k2(int k2, F&& f) {
+  if (k2 == 4) f(std::integral_constant<int, 4>{});
+  else if (k2 == 5) f(std::integral_constant<int, 5>{});
+  else if (k2 == 6) f(std::integral_constant<int, 6>{});
+  else if (k2 == 7) f(std::integral_constant<int, 7>{});
+  else f(std::integral_constant<int, 8>{});
+}
 
 __device__ __forceinline__ uint32_t ld32(const half* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -425,6 +439,9 @@ struct Mat {  // up: xh [p][8192] → 1024 columns; down: xg (pair rows, 4 piece
   __device__ static __forceinline__ const uint32_t* w(const MoeW& W, int e) {
     return UP ? W.tu + size_t(e) * moe_tu_words(K2) : W.td + size_t(e) * moe_td_words(K2);
   }
+  // mixed widths: expert e's (word offset, k2) and its packed quarter
+  __device__ static __forceinline__ uint2 ent(const MoeW& W, int e) { return UP ? W.eu[e] : W.ed[e]; }
+  __device__ static __forceinline__ const uint32_t* wmix(const MoeW& W, uint2 x) { return (UP ? W.tu : W.td) + x.x; }
   __device__ static __forceinline__ const half* act(const ExpArgs& a) { return UP ? a.xh : a.xg; }
   // operand row of pair p, and the place of input column k inside it
   __device__ static __forceinline__ size_t aoff(int p) {
@@ -473,22 +490,26 @@ struct DecG {  // groups a lane loads ahead: 8 k tiles
   static constexpr int D = 8 / G<K2>::KT;
 };
 
-// CTA = (item, 256 columns), warp w = tiles 2w, 2w + 1 of the CTA's 16 (one Grp pair)
+// CTA = (item, 256 columns), warp w = tiles 2w, 2w + 1 of the CTA's 16 (one Grp pair). The body after the preamble
+// (wb: the item's expert's packed quarter at K2); its shared memory is the preamble's
+struct DecSm {
+  int rm[16], rp[16];
+  size_t ra[16];
+  float ey[16][260];
+};
 template <int K2, bool UP>
-__global__ void __launch_bounds__(256) k_mm_dec(const ExpArgs a) {
+__device__ __forceinline__ void mm_dec(const ExpArgs& a, const int4 it, const uint32_t* wb, DecSm& sm) {
   using GG = G<K2>;
   using MT = Mat<UP>;
   constexpr int KT = GG::KT, D = DecG<K2>::D, NG = MT::K / 16 / KT;
   static_assert(NG % D == 0, "groups");
-  __shared__ int rm[16], rp[16];
-  __shared__ size_t ra[16];
-  __shared__ float ey[16][260];
-  // the item is the plan's (finished before the previous launch passed its wait): it and the weights before the wait
-  if ((int)blockIdx.x >= a.info[0]) return;
-  const int4 it = a.items[blockIdx.x];
+  int* rm = sm.rm;
+  int* rp = sm.rp;
+  size_t* ra = sm.ra;
+  float(*ey)[260] = sm.ey;
   const int e = it.x, nb = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const uint32_t* wg = MT::template w<K2>(a.W, e) + size_t(nb * 8 + warp) * GG::kGW;
+  const uint32_t* wg = wb + size_t(nb * 8 + warp) * GG::kGW;
   constexpr size_t kStride = size_t(MT::NP) * GG::kGW;  // words a group row (kg)
   uint4 wn[D];
 #pragma unroll
@@ -565,6 +586,24 @@ __global__ void __launch_bounds__(256) k_mm_dec(const ExpArgs a) {
     }
   }
 }
+template <int K2, bool UP>
+__global__ void __launch_bounds__(256) k_mm_dec(const ExpArgs a) {
+  __shared__ DecSm sm;
+  // the item is the plan's (finished before the previous launch passed its wait): it and the weights before the wait
+  if ((int)blockIdx.x >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.x];
+  mm_dec<K2, UP>(a, it, Mat<UP>::template w<K2>(a.W, it.x), sm);
+}
+// mixed widths: the item's expert's (offset, k2) — weights, read before the wait as the one-width kernel's
+template <bool UP>
+__global__ void __launch_bounds__(256) k_mm_dec_mix(const ExpArgs a) {
+  __shared__ DecSm sm;
+  if ((int)blockIdx.x >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.x];
+  const uint2 x = Mat<UP>::ent(a.W, it.x);
+  const uint32_t* wb = Mat<UP>::wmix(a.W, x);
+  with_k2(int(x.y), [&](auto k) { mm_dec<decltype(k)::value, UP>(a, it, wb, sm); });
+}
 
 // ---- prefill kernels (64-row items, A staged in shared memory by cp.async) -------------------------------------------
 // CTA = (item, 256 columns), warp w = tiles 2w, 2w + 1; 128-wide k chunks double-buffered (a chunk never crosses a
@@ -574,24 +613,26 @@ constexpr int kSmemPf = 2 * 64 * kAS * 2;  // A [2][64][136] fp16 = 34816 B ≥ 
 // MODE 0: the whole plan (Mat; mr unused). 1 (P4500: moe_up_part / moe_down_part) and 2 (moe_up's ranges): only the
 // plan's members [mr.x, mr.y) — an item outside returns, an item across a bound runs its rows inside (the others read as
 // 0 and not stored: rows are independent, the same chain a row) — in the member layouts of MatM (1) or MatR (2)
+// The body after the preamble (wb: the item's expert's packed quarter at K2; smem: the dynamic stage; sm: the static rows)
+struct PfSm {
+  int rm[64], rp[64];
+  size_t ra[64];
+};
 template <int K2, bool UP, int MODE>
-__global__ void __launch_bounds__(256, 2) k_mm_pf(const ExpArgs a, const int2 mr) {
+__device__ __forceinline__ void mm_pf(const ExpArgs& a, const int2 mr, const int4 it, const uint32_t* wb,
+                                      unsigned char* smem, PfSm& sm) {
   using GG = G<K2>;
   using MT = std::conditional_t<MODE == 1, MatM<UP>, std::conditional_t<MODE == 2, MatR<UP>, Mat<UP>>>;
   constexpr bool PART = MODE != 0;
   constexpr int KT = GG::KT, GPC = 8 / KT, kC = MT::K / 128;
-  extern __shared__ __align__(16) unsigned char smem[];
   half* As = reinterpret_cast<half*>(smem);
   float* ey = reinterpret_cast<float*>(smem);
-  __shared__ int rm[64], rp[64];
-  __shared__ size_t ra[64];
-  if ((int)blockIdx.y >= a.info[0]) return;
-  const int4 it = a.items[blockIdx.y];
-  if constexpr (PART)
-    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  int* rm = sm.rm;
+  int* rp = sm.rp;
+  size_t* ra = sm.ra;
   const int e = it.x, nb = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
-  const uint32_t* wg = MT::template w<K2>(a.W, e) + size_t(nb * 8 + warp) * GG::kGW;
+  const uint32_t* wg = wb + size_t(nb * 8 + warp) * GG::kGW;
   constexpr size_t kStride = size_t(MT::NP) * GG::kGW;
   uint4 wn[GPC];
 #pragma unroll
@@ -683,6 +724,28 @@ __global__ void __launch_bounds__(256, 2) k_mm_pf(const ExpArgs a, const int2 mr
       }
     }
   }
+}
+template <int K2, bool UP, int MODE>
+__global__ void __launch_bounds__(256, 2) k_mm_pf(const ExpArgs a, const int2 mr) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ PfSm sm;
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (MODE != 0)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  mm_pf<K2, UP, MODE>(a, mr, it, Mat<UP>::template w<K2>(a.W, it.x), smem, sm);
+}
+template <bool UP, int MODE>
+__global__ void __launch_bounds__(256, 2) k_mm_pf_mix(const ExpArgs a, const int2 mr) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ PfSm sm;
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (MODE != 0)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  const uint2 x = Mat<UP>::ent(a.W, it.x);
+  const uint32_t* wb = Mat<UP>::wmix(a.W, x);
+  with_k2(int(x.y), [&](auto k) { mm_pf<decltype(k)::value, UP, MODE>(a, mr, it, wb, smem, sm); });
 }
 
 // P2950 / P2951 prefill kernels k_pf2 (a fragment of this namespace: it uses the helpers and Mat / MatM above)
@@ -834,6 +897,24 @@ __global__ void __launch_bounds__(256) k_read(const uint32_t* __restrict__ tu, c
   }
   if (acc == 0x9e3779b9u) sink[0] = acc;  // keeps the loads
 }
+// the same for a layer with a mixed side: blockIdx.y = expert j, its up and down quarters' words (sizes by its k2;
+// eu / ed null: a one-width side, offset e · words)
+__global__ void __launch_bounds__(256) k_read_mix(const uint32_t* __restrict__ tu, const uint32_t* __restrict__ td,
+                                                  const uint2* __restrict__ eu, const uint2* __restrict__ ed, int k2u,
+                                                  int k2d, const int* __restrict__ ex, uint32_t* __restrict__ sink) {
+  const int e = ex[blockIdx.y];
+  const uint2 u = eu ? eu[e] : make_uint2(uint32_t(size_t(e) * moe_q_words(k2u)), uint32_t(k2u));
+  const uint2 d = ed ? ed[e] : make_uint2(uint32_t(size_t(e) * moe_q_words(k2d)), uint32_t(k2d));
+  const size_t qu = moe_q_words(int(u.y)) / 4, per = qu + moe_q_words(int(d.y)) / 4;
+  const uint4* pu = reinterpret_cast<const uint4*>(tu + u.x);
+  const uint4* pd = reinterpret_cast<const uint4*>(td + d.x);
+  uint32_t acc = 0;
+  for (size_t q = size_t(blockIdx.x) * 256 + threadIdx.x; q < per; q += size_t(gridDim.x) * 256) {
+    const uint4 v = moe_common::ld_stream(q < qu ? pu + q : pd + (q - qu));
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (acc == 0x9e3779b9u) sink[0] = acc;
+}
 
 // ---- host helpers ----------------------------------------------------------------------------------------------------
 template <class... P, class... A>
@@ -846,19 +927,22 @@ void launch(void (*k)(P...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A&&...
 }
 
 static_assert(moe_tu_words(6) == size_t(kMoeH / 16) * (kMoeIQ / 16) * G<6>::TL::kW &&
-              moe_td_words(8) == size_t(kMoeI / 16) * (kMoeHQ / 16) * G<8>::TL::kW && G<4>::TL::kW == 16, "moe.h sizes");
+              moe_td_words(8) == size_t(kMoeI / 16) * (kMoeHQ / 16) * G<8>::TL::kW && G<4>::TL::kW == 16 &&
+              moe_tu_words(5) == size_t(kMoeH / 16) * (kMoeIQ / 16) * G<5>::TL::kW &&
+              moe_td_words(7) == size_t(kMoeI / 16) * (kMoeHQ / 16) * G<7>::TL::kW, "moe.h sizes");
 
 void pack_dev_k(int k2, int Kt, int Nt, const int16_t* src, uint32_t* d, cudaStream_t s) {
-  auto k = k2 == 4 ? k_pack<4> : k2 == 6 ? k_pack<6> : k_pack<8>;
+  auto k = k2 == 4 ? k_pack<4> : k2 == 5 ? k_pack<5> : k2 == 6 ? k_pack<6> : k2 == 7 ? k_pack<7> : k_pack<8>;
   k<<<1024, 256, 0, s>>>(Kt, Nt, reinterpret_cast<const uint32_t*>(src), d);
   CUDA_CHECK(cudaGetLastError());
 }
 
-// P2950 k_pf2 by bitrate (up K 2 / 3 / 4, down K 3 / 4); its CTA shapes (warps: the up 16, the down 8 — measured) and
-// the probe flags (test hooks)
+// P2950 k_pf2 by bitrate (up K 2 / 3 / 4, down K 3 / 4; kMoeMix: k_pf2_mix); its CTA shapes (warps: the up 16, the down
+// 8 — measured) and the probe flags (test hooks)
 int g_pf_nw_up = 16, g_pf_nw_dn = 8, g_pf_fl = 0;
 template <bool UP, bool PART, int NW>
 auto pf2_kernel(int k2) {
+  if (k2 == kMoeMix) return k_pf2_mix<UP, PART, NW>;
   if constexpr (UP)
     return k2 == 4 ? k_pf2<4, true, PART, NW> : k2 == 6 ? k_pf2<6, true, PART, NW> : k_pf2<8, true, PART, NW>;
   else
@@ -866,7 +950,7 @@ auto pf2_kernel(int k2) {
 }
 template <bool UP, int NW>
 void pf2_attr_nw() {
-  for (int k2 : {4, 6, 8}) {
+  for (int k2 : {4, 6, 8, kMoeMix}) {
     if (!UP && k2 == 4) continue;
     for (auto f : {pf2_kernel<UP, false, NW>(k2), pf2_kernel<UP, true, NW>(k2)})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Pf2Shape<NW>::kSmem));
@@ -882,6 +966,7 @@ int g_q8_nw_up = 16, g_q8_nw_dn = 8;
 float* g_q8_raw = nullptr;
 template <class Q, bool UP, bool PART, int NW>
 auto q8_kernel(int k2) {
+  if (k2 == kMoeMix) return k_q8_mix<Q, UP, PART, NW>;
   if constexpr (UP)
     return k2 == 4 ? k_q8<Q, 4, true, PART, NW> : k2 == 6 ? k_q8<Q, 6, true, PART, NW> : k_q8<Q, 8, true, PART, NW>;
   else
@@ -889,7 +974,7 @@ auto q8_kernel(int k2) {
 }
 template <class Q>
 void q8_attr_q() {
-  for (int k2 : {4, 6, 8}) {
+  for (int k2 : {4, 6, 8, kMoeMix}) {
     for (auto f : {q8_kernel<Q, true, false, 8>(k2), q8_kernel<Q, true, true, 8>(k2)})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8Shape<true, 8>::kSmem));
     for (auto f : {q8_kernel<Q, true, false, 16>(k2), q8_kernel<Q, true, true, 16>(k2)})
@@ -933,7 +1018,7 @@ void launch_pf2(int k2, int items, cudaStream_t s, const ExpArgs& a, int2 mr, co
 }  // namespace
 
 void moe_pack_q(int k2u, int k2d, const int16_t* up, const int16_t* down, uint32_t* tu, uint32_t* td, cudaStream_t s) {
-  if (!moe_k2_ok(k2u, k2d)) qlog::fail("moe", "pack: expert bitrates K %d/2, %d/2 not supported", k2u, k2d);
+  if (!moe_k2_any(k2u) || !moe_k2_any(k2d)) qlog::fail("moe", "pack: expert bitrates K %d/2, %d/2 not supported", k2u, k2d);
   pack_dev_k(k2u, H / 16, IQ / 16, up, tu, s);
   pack_dev_k(k2d, I / 16, HQ / 16, down, td, s);
 }
@@ -990,7 +1075,8 @@ MoeScratch* moe_scratch(int max_rows) {
   if (!attr) {
     for (auto f : {k_mm_pf<4, true, 1>, k_mm_pf<6, true, 1>, k_mm_pf<8, true, 1>, k_mm_pf<4, true, 2>,
                    k_mm_pf<6, true, 2>, k_mm_pf<8, true, 2>, k_mm_pf<6, false, 0>, k_mm_pf<8, false, 0>,
-                   k_mm_pf<6, false, 1>, k_mm_pf<8, false, 1>})
+                   k_mm_pf<6, false, 1>, k_mm_pf<8, false, 1>, k_mm_pf_mix<true, 1>, k_mm_pf_mix<true, 2>,
+                   k_mm_pf_mix<false, 0>, k_mm_pf_mix<false, 1>})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemPf));
     pf2_attr<false>(), pf2_attr<true>();
     q8_attr_q<exl3::Q8I>(), q8_attr_q<exl3::Q8F>();
@@ -1039,18 +1125,30 @@ int moe_test_pf_occ(int nw) {
   return n;
 }
 
+namespace {
+// W' of one packed matrix [16 Kt][16 Nt] at k2 (groups of KT k tiles × 2 column tiles)
+void wprime_k(int k2, const uint32_t* buf, int Kt, int Nt, half* out, cudaStream_t s) {
+  const int ngrp = (Kt / (k2 == 4 ? 4 : 2)) * (Nt / 2);
+  auto k = k2 == 4 ? k_wprime<4> : k2 == 5 ? k_wprime<5> : k2 == 6 ? k_wprime<6> : k2 == 7 ? k_wprime<7> : k_wprime<8>;
+  k<<<cdiv(ngrp, 8), 256, 0, s>>>(buf, Kt, Nt, out);
+}
+}  // namespace
+
 void moe_wprime(const uint32_t* tu, const uint32_t* td, int k2u, int k2d, half* wu, half* wd, cudaStream_t s) {
-  if (!moe_k2_ok(k2u, k2d)) qlog::fail("moe", "wprime: K %d/2, %d/2", k2u, k2d);
-  const int gu = (H / 16 / (k2u == 4 ? 4 : 2)) * (IQ / 32), gd = (I / 16 / 2) * (HQ / 32);
-  (k2u == 4 ? k_wprime<4> : k2u == 6 ? k_wprime<6> : k_wprime<8>)<<<cdiv(gu, 8), 256, 0, s>>>(tu, H / 16, IQ / 16, wu);
-  (k2d == 6 ? k_wprime<6> : k_wprime<8>)<<<cdiv(gd, 8), 256, 0, s>>>(td, I / 16, HQ / 16, wd);
+  if (!moe_k2_any(k2u) || !moe_k2_any(k2d)) qlog::fail("moe", "wprime: K %d/2, %d/2", k2u, k2d);
+  wprime_k(k2u, tu, H / 16, IQ / 16, wu, s);
+  wprime_k(k2d, td, I / 16, HQ / 16, wd, s);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_read_experts(const MoeW& W, const int* experts, int n, cudaStream_t s) {
   static uint32_t* sink = nullptr;
   if (!sink) CUDA_CHECK(cudaMalloc(&sink, 16));
-  k_read<<<48 * 8, 256, 0, s>>>(W.tu, W.td, moe_tu_words(W.k2u), moe_td_words(W.k2d), experts, n, sink);
+  if (W.k2u == kMoeMix || W.k2d == kMoeMix)
+    k_read_mix<<<dim3(8, n), 256, 0, s>>>(W.tu, W.td, W.k2u == kMoeMix ? W.eu : nullptr,
+                                          W.k2d == kMoeMix ? W.ed : nullptr, W.k2u, W.k2d, experts, sink);
+  else
+    k_read<<<48 * 8, 256, 0, s>>>(W.tu, W.td, moe_tu_words(W.k2u), moe_td_words(W.k2d), experts, n, sink);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1058,7 +1156,10 @@ namespace {
 void check(const MoeW& W, const MoeScratch* sc, int T, bool dec) {
   if (T > sc->max_rows) qlog::fail("moe", "%d rows > scratch %d", T, sc->max_rows);
   if (dec && T > kMoeDecMax) qlog::fail("moe", "decode kind: %d rows > %d", T, kMoeDecMax);
-  if (!moe_k2_ok(W.k2u, W.k2d)) qlog::fail("moe", "expert bitrates K %d/2, %d/2 not supported", W.k2u, W.k2d);
+  const bool ou = W.k2u == kMoeMix ? W.eu != nullptr : moe_k2u_one(W.k2u);
+  const bool od = W.k2d == kMoeMix ? W.ed != nullptr : moe_k2d_one(W.k2d);
+  if (!ou || !od)
+    qlog::fail("moe", "expert bitrates K %d/2, %d/2 not supported (0 = mixed, with its width table)", W.k2u, W.k2d);
 }
 // top-8 (ids_in null) and the plan
 void plan(const MoeW& W, MoeScratch* sc, const int* ids_in, int T, bool dec, int* ids, float* wts, cudaStream_t s) {
@@ -1096,7 +1197,10 @@ ExpArgs args(const MoeW& W, MoeScratch* sc, const int* ids) {
 template <int MODE>
 void up_ranges(const MoeW& W, MoeScratch* sc, const bf16* y, int T, int m0, int m1, const ExpArgs& a, cudaStream_t s) {
   const int n = cdiv(m1 - m0, sc->xh_rows), items = max_items(T, false);
-  auto k = W.k2u == 4 ? k_mm_pf<4, true, MODE> : W.k2u == 6 ? k_mm_pf<6, true, MODE> : k_mm_pf<8, true, MODE>;
+  auto k = W.k2u == kMoeMix ? k_mm_pf_mix<true, MODE>
+           : W.k2u == 4     ? k_mm_pf<4, true, MODE>
+           : W.k2u == 6     ? k_mm_pf<6, true, MODE>
+                            : k_mm_pf<8, true, MODE>;
   for (int j = 0; j < n; j++) {
     const int s0 = m0 + int(long(m1 - m0) * j / n), s1 = m0 + int(long(m1 - m0) * (j + 1) / n);
     launch(k_rot<true>, dim3(s1 - s0), dim3(256), 0, s, y, a, s0);
@@ -1148,8 +1252,11 @@ void moe_up(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, int T,
     return;
   }
   launch(k_rot<false>, dim3(P), dim3(256), 0, s, y, a, 0);  // (P ≤ 8 × 128 ≤ xh_rows)
-  launch(W.k2u == 4 ? k_mm_dec<4, true> : W.k2u == 6 ? k_mm_dec<6, true> : k_mm_dec<8, true>, dim3(items, IQ / 256),
-         dim3(256), 0, s, a);
+  launch(W.k2u == kMoeMix ? k_mm_dec_mix<true>
+         : W.k2u == 4     ? k_mm_dec<4, true>
+         : W.k2u == 6     ? k_mm_dec<6, true>
+                          : k_mm_dec<8, true>,
+         dim3(items, IQ / 256), dim3(256), 0, s, a);
 }
 
 void moe_down(const MoeW& W, MoeScratch* sc, const half* xg, int T, bool dec, cudaStream_t s) {
@@ -1159,12 +1266,13 @@ void moe_down(const MoeW& W, MoeScratch* sc, const half* xg, int T, bool dec, cu
   a.xg = xg;
   const int items = max_items(T, dec);
   if (dec)
-    launch(W.k2d == 6 ? k_mm_dec<6, false> : k_mm_dec<8, false>, dim3(items, HQ / 256), dim3(256), 0, s, a);
+    launch(W.k2d == kMoeMix ? k_mm_dec_mix<false> : W.k2d == 6 ? k_mm_dec<6, false> : k_mm_dec<8, false>,
+           dim3(items, HQ / 256), dim3(256), 0, s, a);
   else if (patch::on(patch::moe_pf_swap))
     launch_pf2<false, false>(W.k2d, items, s, a, make_int2(0, 0), nullptr, 1);  // xg: the previous launch's
   else
-    launch(W.k2d == 6 ? k_mm_pf<6, false, 0> : k_mm_pf<8, false, 0>, dim3(HQ / 256, items), dim3(256),
-           size_t(kSmemPf), s, a, make_int2(0, 0));
+    launch(W.k2d == kMoeMix ? k_mm_pf_mix<false, 0> : W.k2d == 6 ? k_mm_pf<6, false, 0> : k_mm_pf<8, false, 0>,
+           dim3(HQ / 256, items), dim3(256), size_t(kSmemPf), s, a, make_int2(0, 0));
 }
 
 // P4500: moe_up in member ranges (prefill kind)
@@ -1208,8 +1316,8 @@ void moe_down_part(const MoeW& W, MoeScratch* sc, const half* xgm, int T, int m0
     launch_pf2<false, true>(W.k2d, max_items(T, false), s, a, make_int2(m0, m1), nullptr, sc->ndn++ ? 2 : 1);
     return;
   }
-  launch(W.k2d == 6 ? k_mm_pf<6, false, 1> : k_mm_pf<8, false, 1>, dim3(HQ / 256, max_items(T, false)),
-         dim3(256), size_t(kSmemPf), s, a, make_int2(m0, m1));
+  launch(W.k2d == kMoeMix ? k_mm_pf_mix<false, 1> : W.k2d == 6 ? k_mm_pf<6, false, 1> : k_mm_pf<8, false, 1>,
+         dim3(HQ / 256, max_items(T, false)), dim3(256), size_t(kSmemPf), s, a, make_int2(m0, m1));
 }
 
 // ---- prefill_8bit ----

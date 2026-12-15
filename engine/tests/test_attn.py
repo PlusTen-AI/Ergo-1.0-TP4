@@ -7,7 +7,7 @@
    4096 @1000, decode 1M × 8)
 3. bitwise: a sequence alone == inside 4 × 8 / 4 × 9 (and a row alone == inside 32 × 1); prefill 4096 == 2 × 2048; each
    speed patch off == on (P2900 / P2902 decode; P2910 at 9 / 12–16 / 24 rows a sequence, its 4 / 5 / 8 warps forced;
-   prefill base == P2905 == P2911 == P2912)
+   prefill base == P2911 == P2912)
 4. ms (L2 flushed, CUDA events, median of 7; decode-kind layers prep + core + fold as one CUDA graph) vs the floors (KV
    bytes at 237.6 GB/s, the bf16 mma.sync rate): decode 1 × 8 / 1 × 9 / 4 × 9 at 8K and 128K (P2910 off / on;
    --dec-vars: its warps forced), prefill 2048 rows at 128K (each prefill form); the step = 16 full + 48 sliding layers
@@ -419,8 +419,8 @@ def run_core(*args, **kw):
 
 
 # the prefill-kind core's forms: (name, patches turned off); the default (every prefill patch on) last
-PF_FORMS = [("base", ("attn_pf_turns", "attn_pf_pvqk")), ("P2905", ("attn_pf_pvqk",)), ("P2911", ("attn_pf_lean",)),
-            ("P2912", ())]
+# (P2905 attn_pf_turns retired 12-14: shadowed by P2911 — its form is gone)
+PF_FORMS = [("base", ("attn_pf_pvqk",)), ("P2911", ("attn_pf_lean",)), ("P2912", ())]
 
 
 def same_bits(a_, b_):

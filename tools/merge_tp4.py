@@ -8,8 +8,10 @@ writes <out dir>/:
                                            rules — the extents split_tp4.py cut (all ranks' extents of a tensor tile it
                                            in source order) — replicated tensors from rank 0, a bf16-stored embedding
                                            widened back to F32 (exact: its low halves are zero). Header = the source's:
-                                           the source's __metadata__ first (rank 0's without the split's world / rules /
-                                           source / rank keys), then the tensors in rank 0's order (= the source's data
+                                           the source's __metadata__ first (rank.json source_metadata; a split from
+                                           before it: rank 0's without the split's world / rules / source / rank keys,
+                                           wrong when the source had a key of those names), then the tensors in rank
+                                           0's order (= the source's data
                                            order) with full shapes, compact JSON padded with spaces to 8 bytes
   config.json, generation_config.json, tokenizer*, chat_template.jinja, LICENSE.md, README.md   copied from rank 0
   SHA256SUMS and the repo files no rank folder holds (quantization_report.json, tools/, .gitattributes)   from the
@@ -185,8 +187,12 @@ def plan(dirs, f, rows, bf16):
     by = {x["name"]: x for x in rows if x["file"] == f}
     if set(by) != set(names):
         raise SystemExit(f"{f}: the table's tensors ≠ the file's")
-    meta = {k: v for k, v in h0.get("__metadata__", {}).items() if k not in SPLIT_META}
-    hdr = {"__metadata__": meta} if meta else {}
+    sm = tt.RANK.get("source_metadata")
+    if sm is not None and f in sm:  # the source's own, as stored (null: it had none)
+        hdr = {} if sm[f] is None else {"__metadata__": sm[f]}
+    else:  # a split from before source_metadata: rank 0's without the split's keys
+        meta = {k: v for k, v in h0.get("__metadata__", {}).items() if k not in SPLIT_META}
+        hdr = {"__metadata__": meta} if meta else {}
     items, at = [], 0
     for k in names:
         x = by[k]
@@ -332,8 +338,8 @@ def main():
     W = len(dirs)
     rj = [json.load(open(os.path.join(d, "rank.json"))) for d in dirs]
     for q, r in enumerate(rj):
-        for k in ("world", "rules", "source", "source_sha256sums", "embedding"):
-            if r[k] != rj[0][k]:
+        for k in ("world", "rules", "source", "source_sha256sums", "embedding", "source_metadata"):
+            if r.get(k) != rj[0].get(k):
                 raise SystemExit(f"{dirs[q]}: rank.json {k} {r[k]!r} ≠ rank 0's {rj[0][k]!r}")
         if r["rank"] != q or r["world"] != W or r["rules"] != RULES:
             raise SystemExit(f"{dirs[q]}: rank {r['rank']} of {r['world']} ({r['rules']}), not rank {q} of {W} ({RULES})")

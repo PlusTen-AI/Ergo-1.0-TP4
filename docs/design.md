@@ -4,10 +4,10 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 ## Precision: the pack's own
 
-The served weights are an EXL3 quantization of Amazon's BF16 release built on HawkBearPig's (the pack, its commit and
-its bits: [README](../README.md#weights)): every linear an EXL3 trellis with the mul1 codebook — the routed experts at
-the pack's per-layer widths (its `config.json`), attention, the shared expert, dense layer 0 and the head wider — and
-every other tensor the original's bytes. The engine runs them as stored, with 16-bit activations (A16) for every
+The served weights are an EXL3 quantization of Amazon's BF16 release made with HawkBearPig's method (the pack, its
+commit and its bits: [README](../README.md#weights)): every linear an EXL3 trellis with the mul1 codebook — the routed
+experts at the pack's widths (its `config.json`: each expert its own, 2 / 2.5 / 3 / 3.5 / 4 bits), attention, the
+shared expert, dense layer 0 and the head wider — and every other tensor the original's bytes. The engine runs them as stored, with 16-bit activations (A16) for every
 answer token (decode, verify rows, drafts); prompt chunks take 8-bit operands by default, a lossy setting
 ([8-bit prompt chunks](#8-bit-prompt-chunks-a-lossy-setting)). **The K/V cache of the 16 full-attention layers is FP8
 E4M3** (unit scale), the official vLLM recipe's setting (`--kv-cache-dtype fp8`, the sliding layers skipped); the 48
@@ -15,7 +15,7 @@ sliding layers keep their rings in bf16, as the recipe does.
 
 | tensors | stored | how they run |
 |---|---|---|
-| routed experts (256 a layer, up / down, relu² between, non-gated) | EXL3 trellis, mul1 codebook, the pack's widths a layer | `kernels/moe` with the common `kernels/expert/fmt_exl3.cuh`: the 16×16 tiles decoded in registers to fp16 (the exact dequantization), `mma.m16n8k16` f16 × f16 → fp32; the input rotated `fp16(H128(x · suh) · 2^-3.5)` per (row, expert) — the format's one rounding point; `suh` differs per expert —, the output `H128(·) · 2^-3.5 · svh` → bf16; relu² in bf16; each expert's output RMSNorm in fp32 times its F32 scale → bf16 (the row's sum of squares: the four output quarters' fp32 partials added in rank order), then weighted by its fp32 routing weight |
+| routed experts (256 a layer, up / down, relu² between, non-gated) | EXL3 trellis, mul1 codebook, the pack's widths — each expert its own (2 / 2.5 / 3 / 3.5 / 4 bits; the earlier packs one a layer side) | `kernels/moe` with the common `kernels/expert/fmt_exl3.cuh` (half-integer widths too): a layer side's experts of every width in one launch (one-width layers keep the one-width kernels); the 16×16 tiles decoded in registers to fp16 (the exact dequantization), `mma.m16n8k16` f16 × f16 → fp32; the input rotated `fp16(H128(x · suh) · 2^-3.5)` per (row, expert) — the format's one rounding point; `suh` differs per expert —, the output `H128(·) · 2^-3.5 · svh` → bf16; relu² in bf16; each expert's output RMSNorm in fp32 times its F32 scale → bf16 (the row's sum of squares: the four output quarters' fp32 partials added in rank order), then weighted by its fp32 routing weight |
 | attention `wqkv`, `wo`; the shared expert's up / down; layer 0's dense up / down; the head `output` | EXL3 trellis, mul1, wider | the common EXL3 dense library `kernels/exl3` (`exl3_dense.h`): the same decode and rotation; decode-kind steps through one batch-invariant chain at any row count (fused, K-split partials with a fixed-order finish, mid-size kernels), prompt chunks through the prefill tiles; the head's logits in fp32 |
 | router `gate_kernel`, `router_bias` | bf16, F32 | `kernels/moe`: bf16 × bf16 products (exact in fp32) summed in a fixed order to fp32 logits; sigmoid, the bias for the choice only, top-8 with ties to the lower expert, weights `s_k · √8 / Σ s` in fp32 (vLLM's `topk_softmax` rule) |
 | embedding `tok_embeddings` | F32 | a vocabulary quarter a rank (P702): its tokens' rows, 0 for the others, summed in fp32 by an all-reduce — the exact rows on every rank |
@@ -144,7 +144,12 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
 ## Scheduler (`server/scheduler.py`)
 
 - Slots (`server.slots`): each running request holds one; prompts are read in `server.chunk`-row prefill chunks
-  (4,096 here; optionally in `decode_chunk` pieces between decode rounds), one prompt at a time.
+  (4,096 here; while others decode, `decode_chunk` rows a call with `decode_rounds` decode rounds after each: 4,096 and
+  1), one prompt at a time — of prompts that need several chunks the one with the fewest rows left, one that waited 8
+  chunks of others first (`server.prefill_shortest` 8).
+- A reply that grows past its reservation while the pool is full pauses; when no running reply can go on, the request
+  placed last is preempted — its caches given back, read again from its prompt and reply so far when room frees, the
+  same tokens (`server.pool_full = "preempt"`).
 - Decode is a speculative round over every decoding sequence: the drafts for each (made at the end of the previous
   round) are verified in one target step, the accepted tokens plus the target's own next one are emitted, the caches
   roll back to the accepted length, and the next drafts are made. Greedy requests get plain decoding's tokens, sampled
@@ -153,7 +158,9 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
   sequence's drafts are dropped and its next round verifies none.
 - Verify lengths: a sequence's drafts are verified while the product of their confidences (the drafter's confidence
   head) stays ≥ `decode.gate` (P803; 0.2, measured on the four nodes; 0 = every draft, vLLM's Fixed K); a sequence
-  that may emit at most c tokens this round verifies at most c − 1 (P804). Every rule keeps the output distribution.
+  that may emit at most c tokens this round verifies at most c − 1 (P804). P684's stopping rule on the drafts' q
+  probabilities (`decode.spec_th` 0.36, `spec_solo` 4, from the round's cost; P809 for greedy sequences) is off: beside
+  the gate it was slower in 4 of 8 measured cases (patches.def). Every rule keeps the output distribution.
 - `/metrics` speculative counters (vLLM's names) count the scheduler's rounds; the warm-up is not in them.
 
 ## Caches and the KV pool
@@ -175,6 +182,8 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
   eagerly (a graph saves 1–1.7 ms a step and holds ~33 MiB a rank a shape). The MoE scratch is sized to one expert
   range of a prompt chunk. A node with the 2.90 pack: the weights 97.7 GiB, the drafter 0.9, the engine's buffers
   ~2.4 at 4,096-row chunks, the driver ~1.2; the KV pool 9.6–10.0 GiB (a 1M-token request: 8.15 GiB with its rings).
+  With the 2.79 pack (each expert at its own width) the pool is 13.3–13.5 GiB uncapped, served capped at
+  `server.kv_pool_gib` 12.55 GiB ≈ 1.60M tokens.
 - Rollback after a verify: only the history shrinks — every cache row is addressed by its absolute position, and the
   rings hold the window plus a step's rows, so a rejected row is rewritten before any query reads it. Nothing is
   recomputed.
@@ -214,7 +223,7 @@ mask forbids is rejected by the target, so the rounds stay lossless.
 
 | family | what |
 |---|---|
-| `attn` | the prologue (q / k RMSNorm and RoPE on sliding layers, one rounding; the cache row: FP8 on full layers, bf16 into the ring on sliding ones) and the core (sliding 512 or full causal GQA, fp32 scores and online softmax, P·V), decode-kind partials folded in a fixed chunk order; the decode row tile by a sequence's rows (P2910), the prefill core's two warp groups taking turns on the tensor cores (P2905, P2911–P2912); the full layers' FP8 prompt core (`attn_pf_fp8.cuh`, `server.prefill_attn_fp8`) |
+| `attn` | the prologue (q / k RMSNorm and RoPE on sliding layers, one rounding; the cache row: FP8 on full layers, bf16 into the ring on sliding ones) and the core (sliding 512 or full causal GQA, fp32 scores and online softmax, P·V), decode-kind partials folded in a fixed chunk order; the decode row tile by a sequence's rows (P2910), the prefill core's two warp groups taking turns on the tensor cores (P2911–P2912); the full layers' FP8 prompt core (`attn_pf_fp8.cuh`, `server.prefill_attn_fp8`) |
 | `moe` | router + top-8 (sigmoid + bias, ties to the lower expert, √8-scaled weights), every routed expert's output quarter (mul1 decode, per-expert input rotation, relu², each pair's partial Σy²), the shared expert's quarter, and after the small all-reduce the combine on the quarter (each expert's output norm, the slot-order weighted sum, the normed shared expert); the prefill kernels with the decoded tile as the MMA's A operand (P2950), by expert range (P4500); their 8-bit forms (`p2952_q8.cuh`, `server.prefill_8bit`: int8 / fp8 up and down, the down's operand gathered as 8-bit pieces) |
 | `glue` | the boundary between sublayers in one kernel a row (the post norm, the gated residual, the next norm, the drafter's taps), relu², the vocabulary-split embedding |
 | `exl3` | the common EXL3 dense library (`exl3_dense.h`: decode chains by row count, K-split partials and finish, paired launches and epilogues, the 1–64-row kernel P1313, prefill tiles incl. P1314's 128 × 128, the 8-bit prompt kinds in `q8_pf.cuh`); the model's switches in `kernels/exl3/exl3.cu` |
@@ -262,7 +271,8 @@ The code: `engine/src/core/comm.*`, `engine/src/kernels/comm/ring.*`.
 
 The reference is vLLM @ `b338d208` (`vllm/models/ergo/nvidia/`, Amazon's day-0 code, and the official recipe) on the
 served pack — the EXL3 weights dequantized bit-exactly ([tools/ref/exl3_ref.py](../tools/ref/exl3_ref.py),
-exllamav3 v1.4.2's mul1 codebook) — written out in plain PyTorch on transformers' Ergo modules where the two agree
+exllamav3 v1.4.2's mul1 codebook, `b1adc573`'s half-integer rates) — written out in plain PyTorch on transformers'
+Ergo modules where the two agree
 ([tools/ref/ergo_ref.py](../tools/ref/ergo_ref.py), [tools/ref/dspark_ergo_ref.py](../tools/ref/dspark_ergo_ref.py);
 vLLM's SM100 kernels do not run on GB10). The rounding points follow it ([model.md](model.md)): the fp32 residual
 stream, bf16 projection inputs (one rounding of each fp32 norm), q / k rounded once after norm and RoPE, fp32 scores

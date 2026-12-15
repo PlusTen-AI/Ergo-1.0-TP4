@@ -4,6 +4,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
+#include <tuple>
 #include <vector>
 
 #include "kernels/moe/moe.h"
@@ -35,7 +36,11 @@ std::vector<torch::Tensor> pack_q(torch::Tensor up, torch::Tensor down) {
   TORCH_CHECK(up.dtype() == torch::kInt16 && down.dtype() == torch::kInt16 && up.dim() == 3 && down.dim() == 3);
   TORCH_CHECK(up.size(0) == 512 && up.size(1) == 64 && down.size(0) == 256 && down.size(1) == 128, "quarter shapes");
   const int k2u = int(up.size(2)) / 8, k2d = int(down.size(2)) / 8;
+#ifdef PLUS_MOE_MIXED
+  TORCH_CHECK(up.size(2) % 8 == 0 && down.size(2) % 8 == 0 && ns::moe_k2_any(k2u) && ns::moe_k2_any(k2d), "widths");
+#else
   TORCH_CHECK(ns::moe_k2_ok(k2u, k2d));
+#endif
   auto tu = torch::empty({int64_t(ns::moe_tu_words(k2u))}, opt(torch::kInt32));
   auto td = torch::empty({int64_t(ns::moe_td_words(k2d))}, opt(torch::kInt32));
   ns::moe_pack_q(k2u, k2d, P<int16_t>(up), P<int16_t>(down), M<uint32_t>(tu), M<uint32_t>(td), cur());
@@ -55,6 +60,49 @@ void set_rank(int r, torch::Tensor router, torch::Tensor bias, torch::Tensor tu,
   W.suh_u = P<half>(suh_u), W.svh_u = P<half>(svh_u), W.suh_d = P<half>(suh_d), W.svh_d = P<half>(svh_d);
   W.enorm = P<float>(enorm);
   W.k2u = k2u, W.k2d = k2d;
+#ifdef PLUS_MOE_MIXED
+  W.eu = W.ed = nullptr;  // (one width; set_mix after this for tables)
+#endif
+}
+
+// mixed widths (moe.h): rank r's sides read through tables — eu / ed int32 CUDA [256, 2] (word offset of expert e's
+// packed quarter in the rank's tu / td, its k2), or an empty tensor: that side keeps set_rank's one width. A module
+// built against kernels/moe sources from before mixed widths (test_moe.py --xh): set_mix with a table fails, side_plan
+// gives the one-width layout (one width, e · words) or fails
+torch::Tensor g_eu[kR], g_ed[kR];
+void set_mix(int r, torch::Tensor eu, torch::Tensor ed) {
+  rk(r);
+#ifdef PLUS_MOE_MIXED
+  ns::MoeW& W = g_w[r];
+  auto one = [&](torch::Tensor& keep, torch::Tensor t, const uint2*& tab, int& k2) {
+    if (!t.defined() || t.numel() == 0) return;
+    chk(t);
+    TORCH_CHECK(t.dtype() == torch::kInt32 && t.dim() == 2 && t.size(0) == ns::kMoeE && t.size(1) == 2, "[256, 2] int32");
+    keep = t, tab = reinterpret_cast<const uint2*>(t.data_ptr()), k2 = ns::kMoeMix;
+  };
+  one(g_eu[r], eu, W.eu, W.k2u);
+  one(g_ed[r], ed, W.ed, W.k2d);
+#else
+  TORCH_CHECK((!eu.defined() || eu.numel() == 0) && (!ed.defined() || ed.numel() == 0),
+              "these kernels have no mixed widths");
+#endif
+}
+// widths.h moe_side_plan: k2 [256] → (one width or 0 = mixed, offsets [256], words)
+std::tuple<int, std::vector<int64_t>, int64_t> side_plan(std::vector<int> k2, bool up) {
+  int one = -1;
+  std::vector<int64_t> off(k2.size());
+#ifdef PLUS_MOE_MIXED
+  std::vector<uint32_t> o32;
+  size_t words = 0;
+  TORCH_CHECK(ns::moe_side_plan(k2.data(), int(k2.size()), up, one, o32, words), "a width outside 4 … 8");
+  for (size_t e = 0; e < k2.size(); ++e) off[e] = o32[e];
+#else
+  for (int k : k2) TORCH_CHECK(k == k2[0] && (up ? ns::moe_k2_ok(k, 6) : ns::moe_k2_ok(4, k)), "one width only");
+  one = k2[0];
+  const size_t words = k2.size() * ns::moe_tu_words(one);
+  for (size_t e = 0; e < k2.size(); ++e) off[e] = int64_t(e * ns::moe_tu_words(one));
+#endif
+  return {one, off, int64_t(words)};
 }
 
 void scratch(int r, int max_rows) {
@@ -202,6 +250,8 @@ void poison(int r) { ns::moe_scratch_poison(g_s[rk(r)], cur()); }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q", &pack_q);
   m.def("set_rank", &set_rank);
+  m.def("set_mix", &set_mix);
+  m.def("side_plan", &side_plan);
   m.def("scratch", &scratch);
   m.def("scratch_bytes", [](int r) { return ns::moe_scratch_bytes(r); });
   m.def("route", &route);

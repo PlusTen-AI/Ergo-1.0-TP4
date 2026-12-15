@@ -70,7 +70,7 @@ __device__ __forceinline__ void apply(float* v, float r, const float* w) {
   }
 }
 
-enum Form : int { kAttn = 0, kFfnMoe = 1, kFfnDense = 2, kRms = 3, kEmbed = 4 };
+enum Form : int { kAttn = 0, kFfn = 2, kRms = 3, kEmbed = 4 };
 
 // P4510 (glue.h "x as the next projection's 8-bit operand"): this row's x = bf16(v) (thread t: columns 2048 p + 8 t + j)
 // → the operand of the EXL3 linear with input signs suh, by kernels/exl3 q8_pf.cuh's rule (rot_kernel) in this kernel's
@@ -139,7 +139,7 @@ __device__ __forceinline__ void q8_row(const float* v32, const half* suh, unsign
   }
 }
 
-// one row a CTA (glue.h): FORM picks the branch input; then the gate (kAttn, kFfn*), the next norm → x
+// one row a CTA (glue.h): FORM picks the branch input; then the gate (kAttn, kFfn), the next norm → x
 // OP (P4510): 0 x = bf16 rows; 1 / 2: x's 8-bit operand (Q8I / Q8F) for the linear with input signs suh instead — x is
 // then the operand rows' base and ldx their stride, both in bytes
 template <int FORM, bool PDL, int OP = 0>
@@ -151,24 +151,11 @@ __global__ void __launch_bounds__(kT) k_row(const void* in, long ldi, GateArgs g
   const long m = blockIdx.x;
   float hv[kPer];
   float* hr = h + m * ldh;
-  if constexpr (FORM == kAttn || FORM == kFfnMoe || FORM == kFfnDense) {
+  if constexpr (FORM == kAttn || FORM == kFfn) {
     float v[kPer];
     const bf16* a = static_cast<const bf16*>(in) + m * ldi;
-    if constexpr (FORM == kFfnMoe) {
-      // s = bf16(rms(fp32 shared) · w_sh), m = bf16(routed + s)
-      float sv[kPer];
 #pragma unroll
-      for (int p = 0; p < 4; p++) ld8(a + kHidden + p * kStride + 8 * t, sv + 8 * p);
-      const float rs = rms_r(sv, sh);
-      apply(sv, rs, g.w_sh);
-#pragma unroll
-      for (int p = 0; p < 4; p++) ld8(a + p * kStride + 8 * t, v + 8 * p);
-#pragma unroll
-      for (int i = 0; i < kPer; i++) v[i] = round_bf16(__fadd_rn(v[i], round_bf16(sv[i])));
-    } else {
-#pragma unroll
-      for (int p = 0; p < 4; p++) ld8(a + p * kStride + 8 * t, v + 8 * p);
-    }
+    for (int p = 0; p < 4; p++) ld8(a + p * kStride + 8 * t, v + 8 * p);
     const float r = rms_r(v, sh);
     apply(v, r, g.w_post);
 #pragma unroll
@@ -308,14 +295,12 @@ void attn_gate(const bf16* a, long lda, const GateArgs& g, float* h, long ldh, b
 
 void ffn_gate(const bf16* mo, long ldm, const GateArgs& g, float* h, long ldh, bf16* x, long ldx, bf16* tap, long ldt,
               int M, bool dec, cudaStream_t s) {
-  if (g.w_sh) row_launch<kFfnMoe>(mo, ldm, g, h, ldh, x, ldx, tap, ldt, M, dec, s);
-  else row_launch<kFfnDense>(mo, ldm, g, h, ldh, x, ldx, tap, ldt, M, dec, s);
+  row_launch<kFfn>(mo, ldm, g, h, ldh, x, ldx, tap, ldt, M, dec, s);
 }
 
 void ffn_gate_q8(const bf16* mo, long ldm, const GateArgs& g, float* h, long ldh, const half* suh, int form, uint8_t* xq,
                  long ldq, bf16* tap, long ldt, int M, cudaStream_t s) {
-  if (g.w_sh) qlog::fail("glue", "ffn_gate_q8: the dense form only (m as it is)");
-  row_launch8<kFfnDense>(mo, ldm, g, h, ldh, suh, form, xq, ldq, tap, ldt, M, s);
+  row_launch8<kFfn>(mo, ldm, g, h, ldh, suh, form, xq, ldq, tap, ldt, M, s);
 }
 
 void rms_bf16(const float* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s) {

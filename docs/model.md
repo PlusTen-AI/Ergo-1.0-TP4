@@ -1,8 +1,8 @@
 # Ergo — what one forward pass computes
 
 The math the engine implements: the target model, the DSpark drafter and the accept rule, the official serving
-techniques. The weights we run are an EXL3 pack built on HawkBearPig's (format only; README "Weights"); everything
-else here is the model maker's behaviour.
+techniques. The weights we run are an EXL3 pack made with HawkBearPig's method (format only; README "Weights");
+everything else here is the model maker's behaviour.
 
 ## Sources
 
@@ -11,7 +11,7 @@ else here is the model maker's behaviour.
 | checkpoint, official MXFP4 | `hf-Ergo/` (card, config, generation_config, template, index) — `Amazon-FMR/Ergo` | `6c3135eb` |
 | checkpoint, BF16 (template source) | `hf-Ergo-bf16/` (+ tokenizer.json / tokenizer.model / LICENSE.md) — `Amazon-FMR/Ergo-bf16` | `173c7520` |
 | drafter | `hf-Ergo-dspark/` (card, config) — `Amazon-FMR/Ergo-dspark` | `dd6ea892` |
-| weights we run | `Plus-Ten/Ergo-EXL3-2.90bpw` = `HawkBearPig/Ergo-EXL3-3.08bpw` (`dc4d327f`) with 23 routed-expert matrices one bit narrower, quantized again from the BF16 release (template, tokenizer and LICENSE identical by sha256) | `4485f26c` |
+| weights we run | `Plus-Ten/Ergo-EXL3-2.79bpw`: `Amazon-FMR/Ergo-bf16` quantized again with HawkBearPig's method (exllamav3 `b1adc573` mul1, LDLQ), each routed expert at its own width — 2 / 2.5 / 3 / 3.5 / 4 bits, 2.748 on average (half-integer rates: exllamav3's, decoded bit-exactly by `tools/ref/exl3_ref.py` and the engine); attention, shared expert and dense 5–6 bits, head 6, embedding and norms the original's bytes. Earlier: `Plus-Ten/Ergo-EXL3-2.90bpw` @ `4485f26c` (1.1), `HawkBearPig/Ergo-EXL3-3.08bpw` @ `dc4d327f` (1.0) | `bc6d1dfe` |
 | **numerics: vLLM Ergo** (`vllm/models/ergo/`, PR #71117 "Add Ergo support", with the vLLM recipe) | `vllm/` (sparse) | `b338d208` (main 2026-12-06) |
 | transformers Ergo (Amazon + HF; the reference HBP's quantizer ran) | `transformers/` (sparse) | `fbdb715c` (main 2026-12-05) |
 | SGLang Ergo — not in main yet: open PR #54692 "core Day-0 support" | `sglang-pr54692/` (the PR's files) | `f6437e18` (JustinTong0323/sglang) |
@@ -343,8 +343,9 @@ it — the same no-rollback argument as the target's sliding rings. Per KV head 
 - Target p: penalties, temperature, top-k / top-p / min-p (T 1.0, top_p 0.99 by default); greedy (T 0): accept while
   draft == target argmax, emit the argmax at the first mismatch (`rejection_sampler_utils.py:734`).
 - Draft count fixed at 8 (`vr:53, 56`); adaptive verification (confidence head) is off by default and lossless.
-- Ours: common `Spec::round` + P16 block_verify (exact integers) + P3201 prob drafts; P684 / P805 / P803 for the
-  verify length (the confidence head exists here); the strict-thinking mask must apply to the verify rows as above.
+- Ours: common `Spec::round` + P16 block_verify (exact integers) + probabilistic drafts (`server/model.py`
+  `PROB_DRAFTS`); P803 (on: `decode.gate` 0.2) / P805 / P684 (off) for the verify length (the confidence head exists
+  here); the strict-thinking mask must apply to the verify rows as above.
 
 ## Chat protocol (server/chat_model.py)
 

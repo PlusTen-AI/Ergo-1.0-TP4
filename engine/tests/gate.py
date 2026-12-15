@@ -58,6 +58,7 @@ ap.add_argument("--chain", action="store_true",
                      "against the reference's (top-8, the 8th / 9th choice scores), and the chain against "
                      "<ref>/<name>-fp8kv.safetensors (the reference with FP8 global-layer KV) when it is there")
 a = ap.parse_args()
+os.makedirs(a.out, exist_ok=True)  # (the report is written at the end: a missing --out folder lost it after the run)
 W, H, EPS = 4, 8192, 1e-12
 
 
@@ -352,7 +353,8 @@ for L in span(a.layers):
     tl = time.time()
     info = E.gate_load(a.model, a.table, L, rows, rows + 64)
     say(f"[gate] layer {L} · {'full' if info['full'] else 'sliding'} · {'dense' if info['dense'] else 'MoE'} · bits "
-        f"{tuple(info['bits'])}{' · K ' + str(tuple(info['k2'])) if 'k2' in info else ''} · load {time.time() - tl:.0f} s")
+        f"{tuple(info['bits'])}{' · K ' + str(tuple(k / 2 if k else 'mixed' for k in info['k2'])) if 'k2' in info else ''} · "
+        f"load {time.time() - tl:.0f} s")
     p = f"layers.{L}."
     s_attn = pk(p + "post_attention_residual.scale").cuda()
     qn, kn = pk(p + "attention.q_norm.weight").float().cuda(), pk(p + "attention.k_norm.weight").float().cuda()

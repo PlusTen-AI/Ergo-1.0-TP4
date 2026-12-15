@@ -1,7 +1,9 @@
-"""EXL3 reference (bit-exact dequantization) for the Ergo HBP EXL3 pack (every linear: mul1 codebook, 2–6 bits) — torch,
-CPU or CUDA (integer work is exact on either). Ported from ExLlamaV3 (v1.4.2 @ 5f3c537, MIT, Copyright (c) 2025
-Turboderp): exllamav3_ext/quant/{codebook.cuh, exl3_dq.cuh, reconstruct.cu}, modules/quant/exl3_lib/quantize.py
-(tensor_core_perm, codebook_mcg_mult). The same file as Inkling-2-Small's tools/ref/exl3_ref.py (mcg) and HY4's (mul1).
+"""EXL3 reference (bit-exact dequantization) for the Ergo EXL3 packs (every linear: mul1 codebook, 2–6 bits; the ergoq-2
+pack's routed experts also 2.5 / 3.5) — torch, CPU or CUDA (integer work is exact on either). Ported from ExLlamaV3
+(v1.4.2 @ 5f3c537, MIT, Copyright (c) 2025 Turboderp): exllamav3_ext/quant/{codebook.cuh, exl3_dq.cuh, reconstruct.cu},
+modules/quant/exl3_lib/quantize.py (tensor_core_perm, codebook_mcg_mult); half-integer rates after b1adc573
+quant/frac.cu (pack_trellis_frac / frac_window), cpu/moe_mul1.cpp (state_end, decode_state_scalar). The same file as
+Inkling-2-Small's tools/ref/exl3_ref.py (mcg) and HY4's (mul1).
 tools/ref/ergo_ref.py decodes with exllamav3's own reconstruct kernel and checks it against wprime() here, bit for bit.
 
 What is canonical here (the engine's kernels must give the same bits):
@@ -17,7 +19,8 @@ A tensor's codebook is its `.mcg` / `.mul1` scalar (the multiplier as int32); no
 not used by this checkpoint).
 
 Run as a script inside the image to self-check against a slow per-bit decoder on real tensors of the pack:
-  python3 tools/ref/exl3_ref.py /models/Ergo-EXL3-3.08bpw
+  python3 tools/ref/exl3_ref.py /models/Ergo-EXL3-3.08bpw [name …]
+(default names: one tensor of every width in config.json — dense, head, each routed width of up and down)
 """
 import torch
 
@@ -74,19 +77,30 @@ def tile_perm(device="cpu"):
 
 
 def tile_k(w16):
-    """int16 words per tile → K (integer bits per weight, 1..8; this checkpoint: 2, 3, 4)."""
+    """int16 words per tile → K: an integer 1..8 (16·K words), or a half-integer 1.5 / 2.5 / 3.5 (24 / 40 / 56 words;
+    mul1 codebook only — exllamav3 b1adc573 quant/bits_k.cuh bits_from_K, quant/exl3_lib/quantize.py trellis_words)."""
     if w16 % 16 == 0 and 1 <= w16 // 16 <= 8:
         return w16 // 16
-    raise ValueError(f"trellis width {w16}: not an integer EXL3 bitrate")
+    if w16 % 16 == 8 and 1 <= w16 // 16 <= 3:
+        return w16 // 16 + 0.5
+    raise ValueError(f"trellis width {w16}: not an EXL3 bitrate (1 … 8, or 1.5 / 2.5 / 3.5)")
+
+
+def window_end(p, K):
+    """End bit of ring position p's 16-bit window: (p+1)·K, generally ⌊(p+1)·2K / 2⌋ (exllamav3 b1adc573
+    cpu/moe_mul1.cpp state_end). Half-integer K = KA + 0.5: positions advance KA new bits at even p, KA + 1 at odd p
+    (quant/frac.cu frac_d with MASK 0xAAAA, quant/exl3_lib/quantize.py frac_k), so the end is the prefix sum S(p)."""
+    k2 = int(round(2 * K))
+    return ((p + 1) * k2) // 2
 
 
 def tile_states(words_u32, K):
     """words_u32: [T, 8K] int64 (each the uint32 of two int16 trellis words, little-endian) → states [T, 256] int64.
     The tile is a ring of 256·K bits, MSB-first within each uint32, words in order; state p = the 16 bits ending at bit
-    (p+1)·K, mod 256·K."""
-    nw, nb = 8 * K, 256 * K
+    window_end(p) ((p+1)·K at integer K), mod 256·K."""
+    nw, nb = int(8 * K), int(256 * K)
     p = torch.arange(256, dtype=torch.int64, device=words_u32.device)
-    b0 = ((p + 1) * K - 16) % nb                  # first bit of the 16-bit window (MSB-first stream index)
+    b0 = (window_end(p, K) - 16) % nb             # first bit of the 16-bit window (MSB-first stream index)
     i0, off = b0 // 32, b0 % 32
     hi = words_u32[:, i0]
     lo = words_u32[:, (i0 + 1) % nw]
@@ -148,22 +162,46 @@ def weight(t):
 # ---- self-check against a slow per-bit decoder -------------------------------------------------------------------
 def slow_tile(u16, K, lut):
     """One tile straight from the bit definitions: stream bits MSB-first in little-endian uint32s; position p's window is
-    the 16 bits ending at (p+1)·K (mod 256·K)."""
+    the 16 bits ending at the sum of the new bits of positions 0 … p — K each, or at K = KA + 0.5 KA at even and KA + 1
+    at odd positions (mod 256·K)."""
     bits = []
     for j in range(0, len(u16), 2):
         u32 = (int(u16[j]) & 0xFFFF) | ((int(u16[j + 1]) & 0xFFFF) << 16)
         bits += [(u32 >> (31 - b)) & 1 for b in range(32)]
     n = len(bits)
     assert n == 256 * K
+    ka = int(K)
     perm = tile_perm().tolist()
     tile = [0.0] * 256
+    end = 0
     for p in range(256):
-        end = (p + 1) * K
+        end += K if ka == K else ka + (p & 1)
         s = 0
         for b in range(end - 16, end):
             s = (s << 1) | bits[b % n]
         tile[perm[p]] = float(lut[s])
     return tile
+
+
+def width_names(cfg):
+    """one EXL3 tensor of every width the config's quantization_config.widths name: layer 0's wqkv and dense down, the
+    first layer at each other dense width, the head, and the first (layer, expert) of every routed up / down width — one
+    number a layer (ergoq-1) or one an expert (ergoq-2)"""
+    w = cfg["quantization_config"]["widths"]
+    names, seen = ["layers.0.attention.wqkv", "layers.0.feed_forward.down", "output"], {("dense", w["dense"][0])}
+    for L, k in enumerate(w["dense"]):
+        if ("dense", k) not in seen:
+            seen.add(("dense", k))
+            names.append(f"layers.{L}.attention.wo")
+    for side in ("up", "down"):
+        for L, ks in enumerate(w["expert_" + side]):
+            if ks is None or L < cfg.get("num_dense_blocks", 1):
+                continue
+            for e, k in enumerate(ks if isinstance(ks, list) else [ks]):
+                if (side, float(k)) not in seen:
+                    seen.add((side, float(k)))
+                    names.append(f"layers.{L}.feed_forward.{side}_proj.{e}")
+    return names
 
 
 def self_check(get, names, lut, tiles=6, log=print):
@@ -202,8 +240,8 @@ if __name__ == "__main__":
     v = lut.float()
     print(f"[exl3] mul1 lut: {len(set(v.tolist()))} values, range [{v.min():.6g}, {v.max():.6g}], mean {v.mean():.4f}, "
           f"std {v.std():.4f}")
-    names = ["layers.0.attention.wqkv", "layers.0.feed_forward.down", "layers.1.feed_forward.up_proj.0",
-             "layers.35.feed_forward.down_proj.200", "output"]
+    import json
+    names = sys.argv[2:] or width_names(json.load(open(os.path.join(d, "config.json"))))
     for n in names:
         assert int(get(n + ".mul1")) & 0xFFFFFFFF == MUL1, n
     print(f"[exl3] total mismatches {self_check(get, names, lut)}")

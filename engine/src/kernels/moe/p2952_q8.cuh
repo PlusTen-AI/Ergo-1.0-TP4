@@ -142,9 +142,17 @@ __device__ __forceinline__ void q8_up_finish(float (&v)[4], int lane, const half
   }
 }
 
+// k_q8 / k_q8_mix (moe.h mixed widths; half-integer K through fmt_exl3.cuh tile_dec8): the preamble (wm 0's wait, the
+// item, PART's skip), then q8_run's body at the expert's K2 (wb: its packed quarter; smem: the stages; sm: the static rows)
+struct __align__(16) Q8Sm {
+  int rm[64], rp[64];
+  long long ra[64];
+  float sv[64];  // (16-byte aligned: float2 reads)
+  float zr[64];
+};
 template <class Q, int K2, bool UP, bool PART, int NW>
-__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
-    k_q8(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm) {
+__device__ __forceinline__ void q8_run(const ExpArgs& a, const int2 mr, const bf16* __restrict__ y, const int wm,
+                                   const int4 it, const uint32_t* wb, unsigned char* smem, Q8Sm& sm) {
   using GG = G<K2>;
   using SH = Q8Shape<UP, NW>;
   using Acc = typename Q::Acc;
@@ -153,24 +161,18 @@ __global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
   constexpr long long RS = PART ? PC : 8LL * PC;                    // down: from one rank's piece to the next
   constexpr size_t kStride = size_t((UP ? IQ : HQ) / 32) * GG::kGW;  // words a group row (kg)
   static_assert(PC % 16 == 0 && 4 * SH::ES * SH::RP <= SH::kSmem, "q8 layout");
-  extern __shared__ __align__(128) unsigned char smem[];
   unsigned char* Ys = smem;
   unsigned char* Q8s = smem + SH::kQ;
   float* ey = reinterpret_cast<float*>(smem);
-  __shared__ int rm[64], rp[64];
-  __shared__ long long ra[64];
-  __shared__ __align__(16) float sv[64];
-  __shared__ float zr[64];
-  if (wm == 0) pdl_wait();
-  if ((int)blockIdx.y >= a.info[0]) return;
-  const int4 it = a.items[blockIdx.y];
-  if constexpr (PART)
-    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  int* rm = sm.rm;
+  int* rp = sm.rp;
+  long long* ra = sm.ra;
+  float* sv = sm.sv;
+  float* zr = sm.zr;
   const int e = it.x, nb = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
   const uint64_t pol = pf2_pol();
-  const uint32_t* wg = (UP ? a.W.tu + size_t(e) * moe_tu_words(K2) : a.W.td + size_t(e) * moe_td_words(K2)) +
-                       size_t(nb * NW + warp) * GG::kGW + 4 * GG::hold(lane);
+  const uint32_t* wg = wb + size_t(nb * NW + warp) * GG::kGW + 4 * GG::hold(lane);
   uint4 wr[GPC];  // the chunk's weight words (chunk c + 1's loaded once tile 1 of chunk c is decoded)
 #pragma unroll
   for (int q = 0; q < GPC; ++q) wr[q] = pf2_ldw(wg + size_t(q) * kStride, pol);
@@ -349,4 +351,31 @@ __global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
     }
   }
   if (wm == 2) pdl_wait();
+}
+template <class Q, int K2, bool UP, bool PART, int NW>
+__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
+    k_q8(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ Q8Sm sm;
+  if (wm == 0) pdl_wait();
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (PART)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  q8_run<Q, K2, UP, PART, NW>(a, mr, y, wm, it, Mat<UP>::template w<K2>(a.W, it.x), smem, sm);
+}
+template <class Q, bool UP, bool PART, int NW>
+__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
+    k_q8_mix(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ Q8Sm sm;
+  if (wm == 0) pdl_wait();
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (PART)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  const uint2 x = Mat<UP>::ent(a.W, it.x);
+  const uint32_t* wb = Mat<UP>::wmix(a.W, x);
+  with_k2(int(x.y),
+          [&](auto k) { q8_run<Q, decltype(k)::value, UP, PART, NW>(a, mr, y, wm, it, wb, smem, sm); });
 }

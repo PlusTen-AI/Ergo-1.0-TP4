@@ -35,8 +35,8 @@
 
 namespace pf8 {
 
-using p2905::bar_arrive;
-using p2905::bar_sync;
+using p2911::bar_arrive;
+using p2911::bar_sync;
 
 constexpr int NW = 8, TN = 64, NT = TN / 8, RT = NW * 16;
 constexpr int kTile = TN * 128;            // a tile's e4m3 K (or V) of one KV head: 64 keys × 8 swizzled 16-B chunks

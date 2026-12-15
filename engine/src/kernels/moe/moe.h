@@ -52,9 +52,17 @@
 // Numerics vs the EP base: the Σ y² order (per rank quarter, then the AR's rank order) and the routed sum (now the
 // official finalize over all 8 slots on one rank, fmaf, one bf16 rounding) — a new base, deterministic.
 //
-// Kernel ladder (docs/ladder.md) — Family: MoE experts + routing  Format: EXL3 mul1 (up K 2 / 3 / 4, down K 3 / 4), A16
+// Kernel ladder (docs/ladder.md) — Family: MoE experts + routing  Format: EXL3 mul1 (up K 2 / 3 / 4, down K 3 / 4 a
+// layer; or K 2 / 2.5 / 3 / 3.5 / 4 an expert — "mixed widths" below), A16
 // Regimes: decode ≤ 16 | mid 17–128 (the dec kind: 16-row items, operands from L2) | prefill > 128 (64-row items staged
 // by cp.async) | long ctx n/a.
+// Mixed widths (a pack whose experts differ in width inside a layer: quantization_config.widths expert_up[L][e] /
+// expert_down[L][e], half-integer K 2.5 / 3.5 among them): every kernel family has a _mix form — ONE launch a layer side
+// as before; a CTA works on one item = one expert, so it reads that expert's (offset, k2) from MoeW::eu / ed and runs the
+// same templated body as the one-width kernel at that width (a CTA-uniform switch; registers / shared memory = the
+// largest width's). Per pair the chains, epilogues and bits are those of the one-width kernel at the expert's width (the
+// decoded W' under the base's chains). A layer side whose experts share one width the one-width kernels take (up 2 / 3
+// / 4, down 3 / 4 — every layer of the HBP 2.90 pack) runs the one-width kernels as before (moe_load decides).
 //   - kind flag dec from the model (decode / verify / draft: true, T ≤ 128; prompt chunk: false); T picks tiles only
 //   - PDL entry everywhere: the router requests its weights before griddepcontrol.wait, the up / down kernels their item
 //     and first weight groups (the plan finished ≥ 2 launches back); x / xh / xg / yq / ss read after it
@@ -75,6 +83,7 @@
 #include "core/common.h"
 #include "core/weights.h"
 #include "kernels/exl3/exl3_dense.h"
+#include "kernels/moe/widths.h"
 
 namespace PLUS_NS {
 
@@ -100,12 +109,17 @@ constexpr int kMoeXq = kMoeTopK * kMoeIQ;    // 8192
 constexpr int kMoeXg = kMoeWorld * kMoeXq;   // 32768
 constexpr int kMoeSsRow = 12;
 
-// One MoE layer's routed part on this rank (device memory). k2u / k2d = 2·K of the layer's up / down trellises (all its
-// experts the same; config.json quantization_config.widths expert_up / expert_down): up K 2 / 3 / 4, down K 3 / 4 →
-// k2u ∈ {4, 6, 8}, k2d ∈ {6, 8} (moe_k2_ok; anything else fails at load). An expert's quarters packed by moe_pack_q as
-// fmt_exl3.cuh Grp<k2, mul1> groups (KT k tiles × a pair of adjacent 16-column tiles, Grp<k2>::kGW uint32 a group):
-//   tu  uint32 [256][512/KT kg][32 np][kGW]   up quarter tiles (2 np, 2 np + 1) at k tiles kg·KT …   (moe_tu_words)
-//   td  uint32 [256][256/KT kg][64 np][kGW]   down quarter tiles                                       (moe_td_words)
+// One MoE layer's routed part on this rank (device memory). k2u / k2d = 2·K of the layer's up / down trellises when all
+// its experts share one width the one-width kernels take — up K 2 / 3 / 4, down K 3 / 4 → k2u ∈ {4, 6, 8}, k2d ∈ {6, 8}
+// (moe_k2u_one / moe_k2d_one) — or kMoeMix: the experts' widths are in eu / ed (each K 2 / 2.5 / 3 / 3.5 / 4 → k2 4 … 8,
+// moe_k2_any; config.json quantization_config.widths expert_up[L][e] / expert_down[L][e], or the trellis shapes: 16·K
+// int16 a tile, half-integer K 40 / 56). An expert's quarters packed by moe_pack_q as fmt_exl3.cuh Grp<k2, mul1> groups
+// (KT k tiles × a pair of adjacent 16-column tiles, Grp<k2>::kGW uint32 a group; the same layout for one width or mixed):
+//   tu  expert e at tu + off_u(e): [512/KT kg][32 np][kGW]   up quarter tiles (2 np, 2 np + 1) at k tiles kg·KT …
+//   td  expert e at td + off_d(e): [256/KT kg][64 np][kGW]   down quarter tiles
+// One width: off(e) = e · moe_tu_words(k2) (moe_td_words); mixed: off(e) = eu[e].x / ed[e].x = Σ_{e' < e} words(k2_e'),
+// the experts back to back in id order (moe_load; widths.h moe_side_plan — kMoeMix, moe_k2u_one / moe_k2d_one /
+// moe_k2_any / moe_k2_ok are there).
 struct MoeW {
   const bf16* router = nullptr;  // feed_forward.gate_kernel transposed: bf16 [256][8192] (the loader transposes; replicated)
   const float* bias = nullptr;   // feed_forward.router_bias fp32 [256] (replicated)
@@ -117,14 +131,17 @@ struct MoeW {
   const half* suh_d = nullptr;   // down_proj.<e>.suh fp16 [256][1024] (entries [1024 r, +1024): this rank's xq rotation)
   const half* svh_d = nullptr;   // down_proj.<e>.svh fp16 [256][2048] (columns [2048 r, +2048))
   const float* enorm = nullptr;  // feed_forward.expert_output_norm.scale fp32 [256][2048] (columns [2048 r, +2048))
-  int k2u = 6, k2d = 6;
+  int k2u = 6, k2d = 6;          // one width (moe_k2u_one / moe_k2d_one) or kMoeMix
+  const uint2* eu = nullptr;     // k2u == kMoeMix: device [256] (word offset of expert e's up quarter in tu, its k2)
+  const uint2* ed = nullptr;     // k2d == kMoeMix: device [256] (… down quarter in td, its k2)
 };
-constexpr bool moe_k2_ok(int k2u, int k2d) { return (k2u == 4 || k2u == 6 || k2u == 8) && (k2d == 6 || k2d == 8); }
-// uint32 of one packed expert quarter: up [8192 → 1024] / down [4096 → 2048] (a 16×16 tile = 4·k2 uint32)
+// uint32 of one packed expert quarter: up [8192 → 1024] / down [4096 → 2048] (a 16×16 tile = 4·k2 uint32; the two are
+// equal: widths.h moe_q_words)
 constexpr size_t moe_tu_words(int k2u) { return size_t(kMoeH / 16) * (kMoeIQ / 16) * (4 * k2u); }
 constexpr size_t moe_td_words(int k2d) { return size_t(kMoeI / 16) * (kMoeHQ / 16) * (4 * k2d); }
+static_assert(moe_tu_words(5) == moe_q_words(5) && moe_td_words(7) == moe_q_words(7), "widths.h moe_q_words");
 // One expert's quarters as the rank's tensors store them (int16 trellis slices, rule d1: up [512][64][8·k2u], down
-// [256][128][8·k2d]; device memory) → its tu / td (device, stream-ordered).
+// [256][128][8·k2d]; device memory) → its tu / td (device, stream-ordered). k2u, k2d: any moe_k2_any width.
 void moe_pack_q(int k2u, int k2d, const int16_t* up, const int16_t* down, uint32_t* tu, uint32_t* td, cudaStream_t s);
 
 // The shared expert's quarter on this rank (kernels/exl3/exl3_dense.h Exl3Lin, the tensor table's "out" splits):
@@ -254,7 +271,8 @@ const int* moe_info(const MoeScratch* sc);
 const int4* moe_items(const MoeScratch* sc);
 const int* moe_members(const MoeScratch* sc);
 const bf16* moe_yq(const MoeScratch* sc);
-// One packed expert quarter → W' fp16 row-major as the kernels decode it: up [8192][1024], down [4096][2048]
+// One packed expert quarter → W' fp16 row-major as the kernels decode it: up [8192][1024], down [4096][2048] (tu / td:
+// the expert's own quarter — mixed widths: tu + eu[e].x; k2u / k2d its widths, any moe_k2_any)
 void moe_wprime(const uint32_t* tu, const uint32_t* td, int k2u, int k2d, half* wu, half* wd, cudaStream_t s);
 // The intermediates (xh ∪ yq, block squares) filled with a NaN pattern, so a kernel that skips a store shows
 void moe_scratch_poison(MoeScratch* sc, cudaStream_t s);

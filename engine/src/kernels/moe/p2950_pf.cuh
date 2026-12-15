@@ -105,26 +105,27 @@ __device__ __forceinline__ void pf2_cp(void* smem, const void* g, bool ok, uint6
                "l"(pol));
 }
 
+// k_pf2 / k_pf2_mix (moe.h mixed widths): the preamble (wm 0's wait, the item, PART's skip), then pf2_run's body at the
+// expert's K2 (wb: its packed quarter; smem: the stages; sm: the static rows)
+struct Pf2Sm {
+  int rm[64], rp[64], ra[64];
+};
 template <int K2, bool UP, bool PART, int NW>
-__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
-    k_pf2(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm, const int fl) {
+__device__ __forceinline__ void pf2_run(const ExpArgs& a, const int2 mr, const bf16* __restrict__ y, const int wm,
+                                    const int fl, const int4 it, const uint32_t* wb, unsigned char* smem, Pf2Sm& sm) {
   using GG = G<K2>;
   using MT = std::conditional_t<PART, MatM<UP>, Mat<UP>>;
   using SH = Pf2Shape<NW>;
   constexpr int KT = GG::KT, GPC = 8 / KT, kC = MT::K / 128, ST = SH::ST, NT = NW * 32;
-  extern __shared__ __align__(128) unsigned char smem[];
   half* As = reinterpret_cast<half*>(smem);
   float* ey = reinterpret_cast<float*>(smem);
-  __shared__ int rm[64], rp[64], ra[64];
-  if (wm == 0) pdl_wait();
-  if ((int)blockIdx.y >= a.info[0]) return;
-  const int4 it = a.items[blockIdx.y];
-  if constexpr (PART)
-    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  int* rm = sm.rm;
+  int* rp = sm.rp;
+  int* ra = sm.ra;
   const int e = it.x, nb = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
   const uint64_t pol = pf2_pol();
-  const uint32_t* wg = MT::template w<K2>(a.W, e) + size_t(nb * NW + warp) * GG::kGW + 4 * GG::hold(lane);
+  const uint32_t* wg = wb + size_t(nb * NW + warp) * GG::kGW + 4 * GG::hold(lane);
   constexpr size_t kStride = size_t(MT::NP) * GG::kGW;
   uint4 wn[GPC];
 #pragma unroll
@@ -246,4 +247,31 @@ __global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
     }
   }
   if (wm == 2) pdl_wait();
+}
+template <int K2, bool UP, bool PART, int NW>
+__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
+    k_pf2(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm, const int fl) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ Pf2Sm sm;
+  if (wm == 0) pdl_wait();
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (PART)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  pf2_run<K2, UP, PART, NW>(a, mr, y, wm, fl, it, Mat<UP>::template w<K2>(a.W, it.x), smem, sm);
+}
+template <bool UP, bool PART, int NW>
+__global__ void __launch_bounds__(NW * 32, NW == 8 ? 2 : 1)
+    k_pf2_mix(const ExpArgs a, const int2 mr, const bf16* __restrict__ y, const int wm, const int fl) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ Pf2Sm sm;
+  if (wm == 0) pdl_wait();
+  if ((int)blockIdx.y >= a.info[0]) return;
+  const int4 it = a.items[blockIdx.y];
+  if constexpr (PART)
+    if (it.y + it.z <= mr.x || it.y >= mr.y) return;
+  const uint2 x = Mat<UP>::ent(a.W, it.x);
+  const uint32_t* wb = Mat<UP>::wmix(a.W, x);
+  with_k2(int(x.y),
+          [&](auto k) { pf2_run<decltype(k)::value, UP, PART, NW>(a, mr, y, wm, fl, it, wb, smem, sm); });
 }

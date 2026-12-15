@@ -2,6 +2,19 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.0 — 2026-12-15
+- weights: the served pack is `Plus-Ten/Ergo-EXL3-2.79bpw` @ bc6d1dfe (2.7946 bpw, 395.6 GB): `Amazon-FMR/Ergo-bf16` quantized again with HawkBearPig's method and tools, each routed expert at its own width, 2–4 bits in half-bit steps (2.748 on average); KL from BF16 0.0245 over all tokens on HawkBearPig's evaluation rows (Amazon's MXFP4 0.0250; the final answers of 66 held-out conversations 0.0248); a node's part ~95 GiB. `serve.model.toml` [paths], `plus.toml` ckpt `Ergo-1.0-EXL3-2.79bpw-TP4`, `tools/split_tp4.py` SOURCE; the 2.90 and 3.08 parts still start
+- KV pool: capped at `server.kv_pool_gib` 12.55 GiB a node ≈ 1.60M tokens (uncapped 13.3–13.5 GiB with this pack); `kv_pool_gib` takes fractions of a GiB (common)
+- engine: mixed expert widths — a layer side's routed experts of every width in one launch, the half-integer EXL3 groups (K 2.5 / 3.5) in the common format library; one-width layers (the 2.90 and 3.08 packs) keep their kernels, the same bits. On the four nodes at 8K: verify steps 1×5 72.0 / 4×5 185.0 ms (2.90 pack 73.5 / 187.9), a 4,096-row chunk at position 0 2,225 ms (2.90 pack 2,216, another day)
+- correctness: the gate passes on this pack (every layer within its bar; exllamav3's reconstruct = `tools/ref/exl3_ref.py` at every width), golden remade on it
+- tools: `rank.json` carries the source's metadata, so the four parts alone give the whole pack back byte for byte (`tools/merge_tp4.py --offline`); `engine/tests/split_check.py` checks every expert's output quarter
+- drafting: P684's stopping rule as settings, `decode.spec_th` 0.36 and `decode.spec_solo` 4 (from this engine's round cost), and P809 (greedy sequences by the same rule; on, but nothing until P684 is) — P684 stays off: measured on the four nodes in one load beside the 0.2 gate, slower in 4 of 8 cases (one / four sequences × code / prose × served sampling / T 0) at th 0.36 and at 0.2 (patches.def)
+- common, served here: long prompts arriving together read fewest rows left first (`server.prefill_shortest` 8: 4 × 18K a second apart, first tokens 11.0 / 22.2 / 35.4 / 44.2 s, 12-13: 30.9 / 34.3 / 37.8 / 41.4), a full pool pauses replies and preempts the request placed last instead of ending one (`server.pool_full` "preempt"), `server.decode_chunk` 4096 with `decode_rounds` 1; an idle session's history kept when a new one shares its start (P146)
+- common: `/v1/completions` prompt checks (an empty prompt, token ids outside the vocabulary → 400, `/detokenize` too), `stop` honoured, unimplemented fields refused; `slots × (drafts + 1)` checked at start (≤ 128 rows: at most 14 slots); P230 verify_cost retired; `./stop.sh` counts only this run's leftovers; `ERGO_PATCHES` between `serve.local.toml` and `--set`; a worker waits for the head as long as the head waits (900 s), the ring's stream waits bounded by `ERGO_RDMA_TIMEOUT_S`
+- patches removed: P1305 / P1306 / P1311 (Ergo makes no such EXL3 call) and P2905 (P2911 always took the prefill core before it)
+- the common layer: `common-1.6.19` → `common-1.6.20` (the GQA attention core and the memory helpers as common code, the same bits)
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.16 — 2026-12-13
 - common: prompt-end prefix checkpoints make room in a full pool (warm long prompts reuse len − 1 again); chunk-end checkpoints thinned; /metrics prefix_ckpt counters
 - image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -30,7 +30,7 @@ weights = "/home/user/models/Ergo-TP4"
 # context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
 # memory_free_gib = 5               # memory left free on each machine after the KV pool
-# kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+# kv_pool_gib = 12.55               # cap on the KV pool, GiB a node (≈ 1.60M tokens; 0 = all the room)
 # chunk = 4096                      # prompt rows a prefill step
 # prefill_8bit = "int8"             # prompt chunks with 8-bit operands: "int8", "fp8", "off" (as the weights are stored)
 # prefill_attn_fp8 = true           # the full layers' prompt attention in FP8 (false: 16-bit, as the answer's tokens)
@@ -40,7 +40,7 @@ weights = "/home/user/models/Ergo-TP4"
 # copy = true                       # copy drafts when a reply repeats text of its history (rewrites, echoed code)
 
 # [thinking]
-# budget_low = 2048                 # thinking-token budget per effort level (0 = none); a request's own wins
-# budget_medium = 8192
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's own wins
+# budget_medium = 0
 # budget_high = 0
 # loop_guard = true                 # close a looping thinking once per reply

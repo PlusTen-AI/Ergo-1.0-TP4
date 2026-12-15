@@ -53,13 +53,12 @@
 //   P2900 attn_dec_pre   decode-kind core with PDL: launch_dependents at entry, the cache tiles older than the step's
 //                        first row requested before griddepcontrol.wait, q after it
 //   P2902 attn_kv_addr   full layers: a tile's row addresses from one page lookup instead of PageView::at a 16-B piece
-//   P2905 attn_pf_turns  prefill-kind core as two groups of 4 warps taking turns on the tensor cores
-//                        (p2905_attn_pf_turns.cuh)
 //   P2910 attn_dec_tile  decode-kind core, full layers: the row tile from the step's rows a sequence (⌈M / B⌉ ≤ 8: 4 warps,
 //                        64 rows; 9–10: 5 warps, 80 rows; more: 8 warps, 128 rows, 1 CTA an SM) — a 9-row verify reads
 //                        its keys once (the base: two 64-row tiles, every key twice)
-//   P2911 attn_pf_pvqk   prefill-kind core: P2905's groups with one turn a tile — P·V(u − 1) then QK(u), the softmax under
-//                        the other group's whole turn (p2911_attn_pf_pvqk.cuh; 96 KiB of shared memory)
+//   P2911 attn_pf_pvqk   prefill-kind core as two groups of 4 warps taking turns on the tensor cores, one turn a tile —
+//                        P·V(u − 1) then QK(u), the softmax under the other group's whole turn (p2911_attn_pf_pvqk.cuh;
+//                        96 KiB of shared memory)
 //   P2912 attn_pf_lean   with P2911: O·α skipped when a warp's α are all 1 (exact), a tile of consecutive rows loaded from
 //                        one base pointer
 // Every decode-kind launch (M ≤ 64) is PDL when P380 dec_pdl is on. All launches are graph-capturable (no host sync,
@@ -158,7 +157,7 @@ size_t attn_ws_bytes(int M);
 
 // The core: q = the prep's qo; kvw the prefill-kind sliding rows (null otherwise); y [M][2048] bf16 (ldy).
 //   kAttnDec      chunk partials → ws, then the fold (a second launch, PDL) writes y
-//   kAttnPrefill  y directly (P2905: the turns kernel; full layers with g_attn_pf_fp8: attn_pf_fp8.cuh)
+//   kAttnPrefill  y directly (P2911: the turns kernel; full layers with g_attn_pf_fp8: attn_pf_fp8.cuh)
 void attn_core(const AttnRows& rows, const bf16* q, long ldq, const AttnW& w, const AttnKv& kv, const uint8_t* kvw,
                void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s);
 
