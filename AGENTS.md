@@ -191,10 +191,8 @@ Tell the person:
 - **Update:** `git pull --ff-only && ./start.sh restart` on the head (the others get its copy). A changed
   `docker/Dockerfile` means a new image tag, built at that start and copied to the others; the old tag stays until the
   person removes it (`docker image ls ergo-plus` on all four machines).
-- **Another pack** (a new `paths.weights_repo` / `weights_revision` in a later version — 1.2's 2.79 pack, every
-  expert quantized again at its own width, follows 1.1's 2.90 pack and 1.0's 3.08 one): cut and copy its parts into a
-  new folder (step 4), set `paths.weights` to it, `./start.sh restart`. The old parts still start (the engine runs all
-  three), with their own KV pool (`/v1/models` shows the context it allows). Keep the folders the person wants; delete
+- **Another pack** (a new `paths.weights_repo` / `weights_revision` in a later version): cut and copy its parts into a
+  new folder (step 4), set `paths.weights` to it, `./start.sh restart`. Keep the folders the person wants; delete
   one only when they say so.
 - **Remove:** `./stop.sh`, then on all four machines `docker rmi` the `ergo-plus` tags and delete the repo folder (its
   `.work/` holds the build and logs). Ask before deleting any weight folder.

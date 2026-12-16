@@ -33,21 +33,21 @@ image = "ergo-plus"
 # pool — the start's [serve] line shows the largest request it takes)
 chunk = 4096
 # memory_free_gib: kept for the system beside the KV pool (common default 12; 5 here: the engine takes ~97 GiB a node
-# with the 2.79 pack — ~100 with the 2.90 — and a Spark with 121.6 GiB of memory)
+# with the 2.79 pack, and a Spark with 121.6 GiB of memory)
 memory_free_gib = 5
 # kv_pool_gib: the pool capped at 12.55 GiB a node ≈ 1.60M tokens (boss 12-15: ~1.6M is the goal) — uncapped the 2.79
 # pack's pool was 6,836 chunks = 13.4 GiB ≈ 1.71M tokens (the 12-15 start line): 13.4 × 1.60 / 1.71 ≈ 12.54; the rest
 # (~0.85 GiB a node more than memory_free_gib, ~6.4 GiB left after the pool) stays free
 kv_pool_gib = 12.55
 # context: the model's 1,048,576 — one request of it takes 8.0 GiB of the pool (≈1.60M tokens at the cap above; uncapped
-# the 2.79 pack's pool ~13.4 GiB, ≈1.71M; the 2.90 pack's ~9.9 GiB, ≈1.26M)
+# the 2.79 pack's pool ~13.4 GiB, ≈1.71M)
 context = 1048576
 # prefill_8bit (serve.toml): Ergo's EXL3 linears and routed experts take 8-bit operands in prompt chunks — "int8" the
 # codebook value's int8 form (q = (byte sum + 2) >> 2 − 128), "fp8" e4m3 of the value; activations per 128-block of a
 # row after the Hadamard rotation. Answer tokens stay A16.
 # prefill_attn_fp8 (serve.toml): the 16 full layers' prompt attention with q and the softmax weights as e4m3 over the
 # FP8 cache's K / V (the 48 sliding layers, window 512, unchanged).
-# Measured 12-09 on the four nodes (2.90 pack; engine/tests/tp4_q8kl.py: KL of the next-token distributions at prompt
+# Measured 12-09 on the four nodes (engine 1.1; engine/tests/tp4_q8kl.py: KL of the next-token distributions at prompt
 # positions against the same prompt read A16 — 27 rows of 2,048 tokens: code, technical, prose, chat, tool sessions,
 # 6,778 positions; and the rows back to back as one 55K-token prompt, 256 positions in its last chunk. Prefill: a
 # 4096-row chunk at position 0 / 131,072, median of 3; A16 1,385 / 1,040 tok/s):
@@ -57,7 +57,7 @@ context = 1048576
 #   attn fp8              0.0072 (98.86 %)     0.0076   1,393 / 1,169
 #   int8 + attn fp8       0.0087 (98.55 %)     0.0120   1,575 / 1,289   ← these defaults
 #   fp8 + attn fp8        0.0137 (98.07 %)     0.0143   1,612 / 1,311
-# For scale: the 2.90 pack against the 3.08 pack is KL 0.011. Answer tokens are computed A16 and see the prompt only
+# Answer tokens are computed A16 and see the prompt only
 # through its KV (their own change is not measured here).
 prefill_8bit = "int8"
 prefill_attn_fp8 = true

@@ -180,9 +180,8 @@ bf16, 120 MiB). The weights a rank: [README](../README.md#weights).
 - Beside the pool: the step CUDA graphs are a fixed serving set (P4501) — every step of up to 9 rows (a sequence's
   draft round, the small steps) captured at the warm-up, before the pool takes the room left; a larger step runs
   eagerly (a graph saves 1–1.7 ms a step and holds ~33 MiB a rank a shape). The MoE scratch is sized to one expert
-  range of a prompt chunk. A node with the 2.90 pack: the weights 97.7 GiB, the drafter 0.9, the engine's buffers
-  ~2.4 at 4,096-row chunks, the driver ~1.2; the KV pool 9.6–10.0 GiB (a 1M-token request: 8.15 GiB with its rings).
-  With the 2.79 pack (each expert at its own width) the pool is 13.3–13.5 GiB uncapped, served capped at
+  range of a prompt chunk. With the 2.79 pack the pool is 13.3–13.5 GiB a node uncapped (a 1M-token request:
+  ~8 GiB with its rings), served capped at
   `server.kv_pool_gib` 12.55 GiB ≈ 1.60M tokens.
 - Rollback after a verify: only the history shrinks — every cache row is addressed by its absolute position, and the
   rings hold the window plus a step's rows, so a rejected row is rewritten before any query reads it. Nothing is

@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.2 — 2026-12-17
+- README: rewritten short — what the engine is for (lossless, official serving as is), the key numbers, the start
+  commands, the weights, the 131K agent-session numbers, requirements and the main settings; design and checks are in
+  `docs/`
+- docs: only the 2.79 pack is documented (README, AGENTS, docs, `serve.model.toml` comments); the 3.08 and 2.90 packs and
+  the numbers measured on them removed
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.1 — 2026-12-16
 - README: 1.2's numbers in a 131K-token agent session (the agent bench's `basic` test, 2026-12-15, engine 1.2.0, the
   2.79 pack, served defaults, effort max): reading the prompt, the next turn after a tool result, 1 to 4 agents at once
