@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.1 — 2026-12-16
+- README: 1.2's numbers in a 131K-token agent session (the agent bench's `basic` test, 2026-12-15, engine 1.2.0, the
+  2.79 pack, served defaults, effort max): reading the prompt, the next turn after a tool result, 1 to 4 agents at once
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.0 — 2026-12-15
 - weights: the served pack is `Plus-Ten/Ergo-EXL3-2.79bpw` @ bc6d1dfe (2.7946 bpw, 395.6 GB): `Amazon-FMR/Ergo-bf16` quantized again with HawkBearPig's method and tools, each routed expert at its own width, 2–4 bits in half-bit steps (2.748 on average); KL from BF16 0.0245 over all tokens on HawkBearPig's evaluation rows (Amazon's MXFP4 0.0250; the final answers of 66 held-out conversations 0.0248); a node's part ~95 GiB. `serve.model.toml` [paths], `plus.toml` ckpt `Ergo-1.0-EXL3-2.79bpw-TP4`, `tools/split_tp4.py` SOURCE; the 2.90 and 3.08 parts still start
 - KV pool: capped at `server.kv_pool_gib` 12.55 GiB a node ≈ 1.60M tokens (uncapped 13.3–13.5 GiB with this pack); `kv_pool_gib` takes fractions of a GiB (common)
