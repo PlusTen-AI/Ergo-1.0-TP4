@@ -47,6 +47,15 @@ with one setting ([8-bit prompt chunks](#8-bit-prompt-chunks)).
 ¹ 0.0237 (the 3.08 pack from BF16, HawkBearPig's measurement) + 3/5 × 0.0110 (the 2.90 pack against the 3.08,
 measured): [Weights](#weights).
 
+<!-- NUMBERS (1.2): the agent bench's `basic` test, 2026-12-15, engine 1.2.0 on the four nodes, served defaults; the
+     rest of [Performance](#performance) is bench_lite. -->
+| Ergo 1.2 on 4× DGX Spark: a 131K-token agent session (agent bench `basic` · effort max · seed 1) | 1.2 · 2.79 pack · 1M |
+| :--- | ---: |
+| reading a cold 131K-token prompt | **1,590 tok/s** · 82.5 s |
+| the next turn after a tool result (+8.2K new tokens, 94 % reused), first token | **6.8 s** |
+| one agent writing, tok/s · accepted | **38.1** · 66 % |
+| four agents at once, total, tok/s · accepted | **65.5** · 64 % |
+
 ```sh
 git clone https://github.com/PlusTen-AI/Ergo-1.0-TP4.git && cd Ergo-1.0-TP4
 cp serve.local.toml.example serve.local.toml   # the three other nodes, the weights folder
@@ -58,7 +67,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 Each node needs its own part of the weights first ([Weights](#weights)). Nothing is installed on the hosts:
 everything runs in one Docker image, all four Sparks the very same one.
 
-**Engine: Plus 1.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 It serves [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) in an EXL3 quantization built on HawkBearPig's
 (the pack in [Weights](#weights)) at tensor parallel 4, one rank on each Spark (GB10, 128 GB unified memory), over a
 ring of ConnectX-7 cables without a switch: each node cabled to the next, the last back to the first. Rank 0 serves
@@ -246,6 +255,24 @@ only the speed, not the numbers a prompt is read with.
   waited 8 chunks of others first (`server.prefill_shortest`, from 1.2; before, one chunk each in turn); requests that
   are decoding run a round between chunks, so a running reply waits ~3–4 s while another prompt's chunk is read (a
   smaller `server.decode_chunk` reads it in pieces).
+
+### A 131K-token agent session (1.2)
+
+<!-- NUMBERS: the agent bench's `basic` test, 2026-12-15, engine 1.2.0, the 2.79 pack, served defaults. -->
+Measured on the four nodes with the agent bench's `basic` test: a 131,162-token agent context read cold, the next turn
+after a tool result, then 1 to 4 agents writing at once (effort max · seed 1; one agent's rate is token-weighted over
+its replies of at least 1,000 tokens; n at once is the server's token counter over each slot's writing time).
+
+| 1.2 · 2.79 pack · 1M | tok/s | accepted · tokens a round |
+| :--- | ---: | ---: |
+| 1 agent writing | **38.1** | 66 % · 3.27 |
+| 2 at once (total) | 52.6 | 64 % · 3.24 |
+| 3 at once (total) | 60.3 | 64 % · 3.18 |
+| 4 at once (total) | **65.5** | 64 % · 3.10 |
+| one agent's fastest 10 s | 55.7 | — |
+| reading the 131K prompt: 1 · 4 at once | **1,590** · 1,590 | first token 82.5 s · slowest 329.8 s |
+
+The next turn after the tool result (+8,158 new tokens, 94 % of the context reused) has its first token in 6.79 s.
 
 ### 8-bit prompt chunks
 
