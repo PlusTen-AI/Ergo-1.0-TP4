@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.3 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `ergo-plus:8ebedc8d` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.2 — 2026-12-17
 - README: rewritten short — what the engine is for (lossless, official serving as is), the key numbers, the start
   commands, the weights, the 131K agent-session numbers, requirements and the main settings; design and checks are in
