@@ -35,7 +35,7 @@ chunk = 4096
 # memory_free_gib: kept for the system beside the KV pool (common default 12; 5 here: the engine takes ~97 GiB a node
 # with the 2.79 pack, and a Spark with 121.6 GiB of memory)
 memory_free_gib = 5
-# kv_pool_gib: the pool capped at 12.55 GiB a node ≈ 1.60M tokens (boss 12-15: ~1.6M is the goal) — uncapped the 2.79
+# kv_pool_gib: the pool capped at 12.55 GiB a node ≈ 1.60M tokens (~1.6M is the goal) — uncapped the 2.79
 # pack's pool was 6,836 chunks = 13.4 GiB ≈ 1.71M tokens (the 12-15 start line): 13.4 × 1.60 / 1.71 ≈ 12.54; the rest
 # (~0.85 GiB a node more than memory_free_gib, ~6.4 GiB left after the pool) stays free
 kv_pool_gib = 12.55
@@ -66,7 +66,7 @@ prefill_attn_fp8 = true
 # fake engine's clock at Ergo's prompt rate) instead of all four near the end (bench 12-13: 30.9 / 34.3 / 37.8 / 41.4 s)
 prefill_shortest = 8
 # while other requests decode, prompt calls of 4,096 rows with one decode round after each (serve.toml
-# server.decode_chunk / decode_rounds; boss 12-14) — at chunk 4096 already so (a piece is never below the chunk); kept
+# server.decode_chunk / decode_rounds) — at chunk 4096 already so (a piece is never below the chunk); kept
 # here so a larger chunk still reads in 4,096-row pieces while replies decode. Same output
 decode_chunk = 4096
 decode_rounds = 1

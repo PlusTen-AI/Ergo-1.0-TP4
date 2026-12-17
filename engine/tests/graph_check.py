@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """graph_check.py — P4501's bounded step graphs on the four-node ring (tools/tpn.sh appends --rank; inside
 tools/pair.sh ABCD), in the serving shape (4 slots, logit_rows 64, the drafter, chunk 2048) with the server's pool
-(kv_pool_init(--pool, 0, warm): the warm-up captures the serving set first):
+(kv_pool_init(--pool, --pool-cap, warm), both by default the serving server.memory_free_gib / kv_pool_gib —
+settings.pool_args: the warm-up captures the serving set first):
   bits    the four slots prefilled to --ctx (a 2048-row chunk in lanes, then the rest as LAST with 64 logit rows spread
           over it: sha256 of those logits), then each shape below run with the defaults (a graph of the frozen set, or
           eagerly outside it), again with P201 step_graph off (eager) and again with the defaults — the logits bitwise
@@ -14,7 +15,8 @@ tools/pair.sh ABCD), in the serving shape (4 slots, logit_rows 64, the drafter, 
   memory  every rank's MemAvailable before / after a sweep of the step shapes the server makes (verify 1 … 4 sequences ×
           1 … 9 rows, copies 2 … 64 rows, plain decoding, injections 2 … 16 rows, prompt rests 2 … 64 rows), each twice
           — and the step graphs held (graph_stats, when the binding has it)
-  tools/pair.sh ABCD tools/tpn.sh graph python3 engine/tests/graph_check.py [--ctx 3000] [--pool 5] [--sweep 0]
+  tools/pair.sh ABCD tools/tpn.sh graph python3 engine/tests/graph_check.py [--ctx 3000] [--pool 5] [--pool-cap C]
+  [--sweep 0]
   [--wrap 36864]
 Rank 0 prints."""
 import argparse
@@ -33,11 +35,14 @@ import ext  # noqa: E402
 import iface  # noqa: E402
 import model as M  # noqa: E402
 import names  # noqa: E402
+import settings  # noqa: E402
 import torch  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ctx", type=int, default=3000)
-ap.add_argument("--pool", type=float, default=5.0)
+ap.add_argument("--pool", type=float, default=None, help="GiB kept free (default: the serving server.memory_free_gib)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--sweep", type=int, default=1, help="0: no memory sweep (a tree whose graphs grow: it would eat the reserve)")
 ap.add_argument("--wrap", type=int, default=36864, help="slot 1's prefill for the wrapped-ring checkpoint (a multiple of "
                 "2048 past the drafter's 32,896 ring rows; 0: no ring checkpoint check)")
@@ -67,7 +72,7 @@ E.init(ext.init_cfg(M, a.model, table, a.rank, os.environ[names.env("HEAD_IP")],
                     pool=True, world=4, links=os.environ.get(names.env("LINKS"), "")))
 ext.after_init(E, M)
 t0 = time.time()
-n = E.kv_pool_init(a.pool, 0.0, True)
+n = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # the served pool
 mf = E.mem_free()
 gs = E.graph_stats() if hasattr(E, "graph_stats") else {}
 say(f"[pool] warm + pool {time.time() - t0:.0f} s · {n} chunks · {n * 2 / 1024:.2f} GiB a rank ≈ "

@@ -25,6 +25,7 @@ import model as M  # noqa: E402
 import names  # noqa: E402
 import ext  # noqa: E402
 import iface  # noqa: E402
+import settings  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -36,7 +37,10 @@ ap.add_argument("--chunk", type=int, default=2048)
 ap.add_argument("--ctx", type=int, default=1048576)
 ap.add_argument("--steps", type=int, default=16)
 ap.add_argument("--draft", action="store_true", help="greedy spec rounds with the DSpark drafter")
-ap.add_argument("--reserve", type=float, default=6.0, help="kv_pool_init's memory_free_gib")
+ap.add_argument("--reserve", type=float, default=None, help="kv_pool_init's memory_free_gib (default: the serving "
+                "server.memory_free_gib — settings.pool_args)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--phases", default="default", help="--draft: the prefill + rounds again per phase (reset between), "
                 "each with its patches: default · nograph (P751 off) · plain (P751, P3108, P3110 off) · nostep (P201 off) · "
                 "eager (all of these off); the "
@@ -69,7 +73,7 @@ facts = E.init(cfg)
 say(f"init · {time.time() - t1:.0f} s · facts {facts}")
 if a.draft:
     say(f"draft_init {E.draft_init(M.DRAFTER, M.draft_args(None))}")
-chunks = E.kv_pool_init(a.reserve, 0.0, True)
+chunks = E.kv_pool_init(*settings.pool_args(ROOT, a.reserve, a.pool_cap), True)  # the served pool
 mf = E.mem_free()
 say(f"pool {chunks} chunks · {chunks * 2 / 1024:.2f} GiB · ≈ {chunks * 2 * 1024 * 1024 / M.TOKEN_BYTES / 1e6:.2f}M "
     f"tokens a slot's caches at most · MemAvailable by rank {['%.1f' % x for x in mf]} GiB")

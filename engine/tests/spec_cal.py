@@ -5,7 +5,7 @@ comparison: the content's acceptance is the same for every rule), ms per emitted
 sequence's drafts' σ(conf) with what it verified and emitted (the drafter's acceptance by position, the confidence
 head's calibration at the serving sampling).
   tools/pair.sh ABCD tools/tpn.sh spec python3 engine/tests/spec_cal.py [--ctx 8192] [--rules 'all=0;g3=0.3;cost=-1']
-      [--c1 150] [--c4 300] [--warm 40] [--pool 5]
+      [--c1 150] [--c4 300] [--warm 40] [--pool [G]] [--pool-cap C]
 A rule is draft_init's gate (model/model.cc spec_lengths): 0 every draft (Fixed K), > 0 P803 (a sequence's drafts while
 Π σ(conf) ≥ gate), −1 P805 (the round's rows together by server/model.py ROUND_VERIFY_MS / ROUND_REST_MS). The drafter
 drafts 8 every round whatever the rule (only the verified count changes; lossless either way).
@@ -45,12 +45,16 @@ ap.add_argument("--rules", default="all=0;g2=0.2;g3=0.3;g5=0.5;cost=-1")
 ap.add_argument("--c1", type=int, default=150, help="rounds a sequence, 4 sequences in turn (0: no c1 phase)")
 ap.add_argument("--c4", type=int, default=300, help="rounds of all 4 (0: no c4 phase)")
 ap.add_argument("--warm", type=int, default=40, help="untimed rounds a phase first (graphs)")
-ap.add_argument("--pool", type=float, default=-1.0, help="the server's KV pool right after draft_init (GiB kept free)")
+ap.add_argument("--pool", type=float, nargs="?", default=-1.0, const=None, help="the server's KV pool right after "
+                "draft_init (GiB kept free; bare --pool: the serving server.memory_free_gib — settings.pool_args)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--chunk", type=int, default=SV["chunk"])
 ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--port", type=int, default=29611)
 a = ap.parse_args()
+POOL = a.pool is None or a.pool >= 0
 R0 = a.rank == 0
 S, CH, NR = 4, a.chunk, 1 + M.DRAFTS
 
@@ -75,10 +79,10 @@ with open(os.path.join(HERE, "tp4_prompts.json")) as f:
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(ext.init_cfg(M, a.model, table, a.rank, os.environ[names.env("HEAD_IP")], a.port, S,
                     a.ctx + (a.warm + max(a.c1, a.c4)) * NR + CH, CH,
-                    max(NR * S, 64), pool=a.pool >= 0, world=4, links=os.environ.get(names.env("LINKS"), "")))
+                    max(NR * S, 64), pool=POOL, world=4, links=os.environ.get(names.env("LINKS"), "")))
 f = ext.after_init(E, M)  # draft_init with every draft (gate 0)
-if a.pool >= 0:  # the serving shape: the pool after draft_init (a collective: every rank calls)
-    n = E.kv_pool_init(a.pool, 0.0, True)
+if POOL:  # the serving shape: the pool after draft_init (a collective: every rank calls)
+    n = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # the served pool
     mf = E.mem_free()
     say(f"[pool] {n} chunks · {n * 2 / 1024:.2f} GiB a rank ≈ {n * 2 ** 21 / M.TOKEN_BYTES / 1e6:.2f}M tokens · "
         f"MemAvailable by rank {['%.1f' % x for x in mf]} GiB")
