@@ -39,7 +39,7 @@ cp serve.local.toml.example serve.local.toml   # the three other nodes, the weig
 ./stop.sh          # drains, stops all four, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.2.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
